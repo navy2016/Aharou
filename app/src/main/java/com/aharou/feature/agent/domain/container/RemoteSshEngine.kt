@@ -44,8 +44,8 @@ private const val TAG = "RemoteSshEngine"
 /**
  * [CommandEngine] 的远程 SSH 实现：用 sshj exec channel 在远程服务器上执行命令。
  *
- * 共享一个 [RemoteSshConnection]（持有 sshj [SSHClient]）执行命令；文件读写由 [RemoteSftpFileAccess]
- * 走另一条独立的 SFTP transport（见 [RemoteSshConnection.sftp]），两者隔离互不影响。
+ * 从 [ExecutionSshConnections] 取得目标连接并持有到命令收尾；同目标的文件读写使用
+ * 独立的 SFTP transport（见 [RemoteSshConnection.sftp]），两者隔离互不影响。
  *
  * 与 [LinuxContainerEngine] 的语义对应：
  * - [ensureInstalled]：建立/维持 SSH 连接（对应本地解压 rootfs）；
@@ -55,6 +55,7 @@ private const val TAG = "RemoteSshEngine"
  */
 class RemoteSshEngine @Inject constructor(
     private val connection: RemoteSshConnection,
+    private val executionConnections: ExecutionSshConnections,
     private val profileResolver: ContainerProfileResolver,
     private val connectionResolver: ActiveRemoteConnectionResolver,
     private val bootstrapSync: RemoteBootstrapSync,
@@ -64,17 +65,12 @@ class RemoteSshEngine @Inject constructor(
 
     private companion object {
         const val TAG = "RemoteSshEngine"
-        /** 共享区回拉间隔：0 表示每条远程命令都拉一次。
-         *
-         * 原本定 5 分钟，实测写完信立刻看手机是拿不到的（要等下一个窗口），
-         * 而共享区实际只有几十 KB（大文件不入镜像），每次拉一遍的开销可以忽略。 */
-        const val SHARED_PULL_INTERVAL_MS = 0L
     }
 
     init {
         // 断开前把远端 ~/shared 的改动拉回手机：连上时只铺一次，期间 AI 在远端写的
         // 信箱/待办靠这一步带回，否则只推不拉会让那些内容永远回不到手机。
-        connection.setOnBeforeDisconnect { bootstrapSync.pullShared() }
+        connection.setOnBeforeDisconnect { target -> bootstrapSync.pullShared(target) }
     }
 
     private val _initProgress = MutableStateFlow<ContainerInitState>(ContainerInitState.Idle)
@@ -82,100 +78,70 @@ class RemoteSshEngine @Inject constructor(
 
     private val connectMutex = Mutex()
 
-    /** 上次回拉共享区的时刻（毫秒）。 */
-    @Volatile
-    private var lastSharedPullAt = 0L
+    private class Injection { val lock = Mutex(); var signature: String? = null; var revision = -1L }
+    private val injections = java.util.WeakHashMap<RemoteSshConnection, Injection>()
 
     /**
-     * 上一次注入到远端的凭据指纹（主机 + 凭据 + 工作区）。切工作区容器不会断开 SSH，
-     * 所以同步必须靠每次命令前的检查；又不能让每条命令都重写远端三个文件，故用指纹去重。
-     */
-    private var lastInjectSignature: String? = null
-
-    /**
-     * 按**本次执行所属工作区**解析容器与它的 SSH 连接，配置不一致就重连。
+     * 按本次执行所属工作区取得连接令牌，持续持有到命令输出和通道全部收尾。
      *
      * 不能依赖全局 active_profile 那条：容器可以按工作区指定，全局仍是本地时那条收集器
      * 根本不建立连接，执行会报「SSH 连接失败: 未配置 SSH 连接」。
      */
-    private suspend fun ensureConnectedFor(projectPath: String?, execution: ExecutionBinding? = null) {
+    private suspend fun acquireFor(projectPath: String?, execution: ExecutionBinding?): ExecutionSshConnections.Lease {
         val profile = execution?.let(profileResolver::forExecution) ?: profileResolver.forWorkspace(projectPath)
-        if (profile.mode != ExecutionMode.REMOTE_SSH) {
-            // 这个工作区已改成非远程（或覆盖被取消）：若还挂着旧 SSH 连接就断开，
-            // 断开会先回拉远端共享区（见 RemoteSshConnection.disconnect）。
-            // 不在这里收尾的话，覆盖改回本地后连接会一直挂着，远端写的文件也永不回来。
-            if (connection.isConnected()) {
-                FileLogger.i(TAG, "工作区已切回非远程环境，断开残留的 SSH 连接")
-                runCatching { connection.disconnect() }
-                    .onFailure { FileLogger.w(TAG, "断开残留连接失败", it) }
-            }
-            throw IllegalStateException("工作区 ${projectPath ?: "（未指定）"} 解析出的容器 ${profile.name} 不是远程 SSH 类型")
+        if (profile.mode != ExecutionMode.REMOTE_SSH)
+            throw IllegalStateException("工作区 ${projectPath.orEmpty()} 解析出的容器 ${profile.name} 不是远程 SSH 类型")
+        val lease = if (execution != null) executionConnections.acquire(execution) else {
+            val cfg = connectionResolver.configForProfile(profile.id) ?: throw IllegalStateException("SSH profile is not configured")
+            executionConnections.acquire(cfg)
         }
-        val cfg = connectionResolver.configForProfile(profile.id)
-            ?: throw IllegalStateException("容器 ${profile.name} 未配置可用的 SSH 连接")
-        if (execution != null && cfg.executionIdentity() != execution.sshIdentity) throw java.io.IOException("SSH execution identity changed")
-        if (connection.isConnected() && connection.config == cfg) {
-            // 连接已就绪：这里就必须回拉——下面的「建连」分支只在首次连接时跑，
-            // 挂在这里之后会导致首次之后再也不回拉（实测各条命令都只刷首次那一次）。
-            maybePullShared()
-            // 凭据同步同理，而且更隐蔽：切工作区容器不会断开连接，只挂在建连分支上会让
-            // 「自动注入」开关打开后远端一直停在旧配置（实测 debug 包重连两次都没有注入日志）。
-            syncGitCredentialsIfEnabled()
-            return
+        try {
+            val target = lease.connection
+            bootstrapSync.syncIfNeeded(target)
+            // 每条命令前回拉小文件，同时固定凭据同步的目标，不能跟随界面选中的服务器。
+            bootstrapSync.pullShared(target)
+            syncGitCredentialsIfEnabled(target)
+            return lease
+        } catch (error: Throwable) {
+            lease.release()
+            throw error
         }
-        connectMutex.withLock {
-            if (connection.isConnected() && connection.config == cfg) return@withLock
-            connection.connect(cfg)
-        }
-        // 连上后把内置文档/子代理/团队铺到远端（同一目标只铺一次）：不铺的话远端 ~/.aharou 下
-        // 只有 workspaces，AI 读不到文档、内置 Explore 子代理也不存在。
-        bootstrapSync.syncIfNeeded()
-        // 首连也回拉一次，把远端已改过的共享区文件带回来。
-        maybePullShared()
-        // git 凭据：用户开了「自动注入」才铺，否则不动服务器上的任何 git 配置。
-        // 之前这条只在凭据页手动切换开关时才触发，按工作区连上（全局仍是本地）时不会同步，
-        // 远程里 `git push` 就会认证失败。
-        syncGitCredentialsIfEnabled()
-        // `~/workspace` 指向本工作区（远程路径与本地区别大，AI 习惯用这个别名）
-        projectPath?.takeIf { it.isNotBlank() && execution == null }
-            ?.let { connection.remoteWorkspaceFor(it) }
-            ?.let { connection.updateWorkspaceSymlink(it) }
-    }
-
-    /** 距上次回拉超过 [SHARED_PULL_INTERVAL_MS] 就拉一次；跟着命令走，不额外轮询。 */
-    private suspend fun maybePullShared() {
-        val now = System.currentTimeMillis()
-        if (SHARED_PULL_INTERVAL_MS > 0 && now - lastSharedPullAt < SHARED_PULL_INTERVAL_MS) return
-        lastSharedPullAt = now
-        bootstrapSync.pullShared()
     }
 
     /** 用户为该服务器开了「自动注入」时，把 App 的 git 凭据铺到远端；关闭时什么都不做。 */
-    private suspend fun syncGitCredentialsIfEnabled() {
-        runCatching {
-            val cfg = connection.config ?: return@runCatching
-            val host = cfg.host
-            val port = cfg.port
-            val key = injectSettings.serverKey(host, port)
-            if (!injectSettings.isAutoInjectEnabled(key)) {
-                // 关掉开关后凭据页会撤销远端文件，指纹必须一并作废，
-                // 否则重新打开时签名没变会跳过上传，远端就一直是空的。
-                lastInjectSignature = null
-                return@runCatching
-            }
-            val creds = credentialRepository.getAll().first()
-            val workspaceRoot = cfg.remoteWorkspacePath.orEmpty()
-            if (workspaceRoot.isBlank() || creds.isEmpty()) return@runCatching
-            // 指纹去重：内容没变就不重写远端文件；开关关闭后重新打开（或凭据改了）指纹会变。
-            val signature = buildString {
-                append(key).append('|').append(workspaceRoot).append('|')
-                creds.sortedBy { it.host }.forEach { append(it.host).append(':').append(it.username).append(':').append(it.token.hashCode()).append(',') }
-            }
-            if (signature == lastInjectSignature) return@runCatching
-            connection.uploadGitCredentialConfig(creds, workspaceRoot)
-            lastInjectSignature = signature
-            FileLogger.i(TAG, "已向远程注入 ${creds.size} 条 git 凭据（$host:$port）")
-        }.onFailure { FileLogger.w(TAG, "远程 git 凭据注入失败", it) }
+    private suspend fun syncGitCredentialsIfEnabled(target: RemoteSshConnection) {
+        val injection = synchronized(injections) { injections.getOrPut(target) { Injection() } }
+        injection.lock.withLock {
+            runCatching {
+                val cfg = target.config ?: return@runCatching
+                val host = cfg.host
+                val port = cfg.port
+                val key = injectSettings.serverKey(host, port)
+                if (!injectSettings.isAutoInjectEnabled(key)) {
+                    // 关掉开关后凭据页会撤销远端文件，指纹必须一并作废，
+                    // 否则重新打开时签名没变会跳过上传，远端就一直是空的。
+                    injection.signature = null
+                    return@runCatching
+                }
+                val creds = credentialRepository.getAll().first()
+                val workspaceRoot = cfg.remoteWorkspacePath.orEmpty()
+                if (workspaceRoot.isBlank() || creds.isEmpty()) return@runCatching
+                // 指纹去重：内容没变就不重写远端文件；开关关闭后重新打开（或凭据改了）指纹会变。
+                val signature = buildString {
+                    append(key).append('|').append(workspaceRoot).append('|')
+                    creds.sortedBy { it.host }.forEach { append(it.host).append(':').append(it.username).append(':').append(it.token.hashCode()).append(',') }
+                }
+                val revision = target.credentialRevision
+                if (signature == injection.signature && injection.revision == revision) return@runCatching
+                val uploaded = target.uploadGitCredentialConfig(creds, workspaceRoot) { injectSettings.isAutoInjectEnabled(key) }
+                // Keep the revision returned under the account lock, not a later writer's revision.
+                if (uploaded != null) {
+                    injection.signature = signature
+                    injection.revision = uploaded
+                    FileLogger.i(TAG, "已向远程注入 ${creds.size} 条 git 凭据（$host:$port）")
+                }
+            }.onFailure { if (it is CancellationException) throw it; FileLogger.w(TAG, "远程 git 凭据注入失败", it) }
+        }
     }
 
     override fun runCommandStream(
@@ -183,18 +149,19 @@ class RemoteSshEngine @Inject constructor(
         projectPath: String?,
         timeoutMs: Long, execution: ExecutionBinding?
     ): Flow<CommandEvent> = flow {
-        ensureConnectedFor(projectPath, execution)
-        emitAll(streamExec(command, projectPath, timeoutMs, execution))
+        val lease = acquireFor(projectPath, execution)
+        try { emitAll(streamExec(command, projectPath, timeoutMs, execution, lease.connection)) }
+        finally { lease.release() }
     }.flowOn(Dispatchers.IO)
 
     private fun streamExec(
         command: String,
         projectPath: String?,
-        timeoutMs: Long, execution: ExecutionBinding?
+        timeoutMs: Long, execution: ExecutionBinding?, target: RemoteSshConnection
     ): Flow<CommandEvent> = channelFlow {
         val effectiveTimeout = timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS)
         FileLogger.d(TAG, "执行命令(远程流式) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
-        val session = connection.startBoundExecSession(buildCdCommand(command, projectPath, execution), execution?.sshIdentity)
+        val session = target.startBoundExecSession(buildCdCommand(command, projectPath, execution, target), execution?.sshIdentity)
         val timedOut = AtomicBoolean(false)
         val watchScope = CoroutineScope(Dispatchers.IO + Job())
         val watchdog = watchScope.launch {
@@ -208,7 +175,7 @@ class RemoteSshEngine @Inject constructor(
         // 取消监听挂在当前 job 下、用 awaitCancellation 挂起：父 job 一取消就立刻走到 finally。
         // 不能用 invokeOnCompletion——它只在 job 完成时回调，而命令卡在阻塞读流上时协程停在
         // cancelling 永不完成，钩子便永远不触发，session 也就关不掉（本地引擎踩过同一个坑）。
-        val cancellationCloser = CoroutineScope(currentCoroutineContext()).launch {
+        val cancellationCloser = CoroutineScope(currentCoroutineContext()).launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             try {
                 awaitCancellation()
             } finally {
@@ -262,8 +229,9 @@ class RemoteSshEngine @Inject constructor(
         projectPath: String?,
         timeoutMs: Long, execution: ExecutionBinding?
     ): String = withContext(Dispatchers.IO) {
-        ensureConnectedFor(projectPath, execution)
-        execCaptured(command, projectPath, timeoutMs, execution = execution).output
+        val lease = acquireFor(projectPath, execution)
+        try { execCaptured(command, projectPath, timeoutMs, execution = execution, target = lease.connection).output }
+        finally { lease.release() }
     }
 
     override suspend fun runCommandSyncWithExit(
@@ -271,8 +239,9 @@ class RemoteSshEngine @Inject constructor(
         projectPath: String?,
         timeoutMs: Long, execution: ExecutionBinding?
     ): CommandResult = withContext(Dispatchers.IO) {
-        ensureConnectedFor(projectPath, execution)
-        execCaptured(command, projectPath, timeoutMs, execution = execution)
+        val lease = acquireFor(projectPath, execution)
+        try { execCaptured(command, projectPath, timeoutMs, execution = execution, target = lease.connection) }
+        finally { lease.release() }
     }
 
     override suspend fun runCommandSyncIfReady(
@@ -280,12 +249,16 @@ class RemoteSshEngine @Inject constructor(
         projectPath: String?,
         timeoutMs: Long, execution: ExecutionBinding?
     ): CommandResult? {
-        if (!isContainerInstalled()) return null
-        return runCatching { execCaptured(command, projectPath, timeoutMs, execution = execution) }
-            .getOrElse {
-                FileLogger.w(TAG, "远程命令执行失败(连接可能已断): ${sanitizeCommandForLog(command)}", it)
-                null
-            }
+        val profile = execution?.let(profileResolver::forExecution) ?: profileResolver.forWorkspace(projectPath)
+        val config = connectionResolver.configForProfile(profile.id) ?: return null
+        if (execution != null && config.executionIdentity() != execution.sshIdentity) return null
+        val lease = executionConnections.acquireIfReady(config) ?: return null
+        return try { execCaptured(command, projectPath, timeoutMs, execution = execution, target = lease.connection) }
+        catch (error: CancellationException) { throw error }
+        catch (error: Exception) {
+            FileLogger.w(TAG, "远程命令执行失败(连接可能已断): ${sanitizeCommandForLog(command)}", error)
+            null
+        } finally { lease.release() }
     }
 
     override suspend fun runCommandSyncUnbounded(
@@ -293,21 +266,26 @@ class RemoteSshEngine @Inject constructor(
         projectPath: String?,
         timeoutMs: Long, execution: ExecutionBinding?
     ): CommandResult = withContext(Dispatchers.IO) {
-        ensureConnectedFor(projectPath, execution)
-        execCaptured(command, projectPath, timeoutMs, unbounded = true, execution = execution)
+        val lease = acquireFor(projectPath, execution)
+        try { execCaptured(command, projectPath, timeoutMs, unbounded = true, execution = execution, target = lease.connection) }
+        finally { lease.release() }
     }
 
     private suspend fun execCaptured(
         command: String,
         projectPath: String?,
         timeoutMs: Long,
-        unbounded: Boolean = false, execution: ExecutionBinding? = null
+        unbounded: Boolean = false, execution: ExecutionBinding? = null, target: RemoteSshConnection
     ): CommandResult = withContext(Dispatchers.IO) {
         val effectiveTimeout = timeoutMs.coerceIn(1L, CommandEngine.MAX_TIMEOUT_MS)
         FileLogger.d(TAG, "执行命令(远程同步) cwd=$projectPath timeout=${effectiveTimeout}ms: ${sanitizeCommandForLog(command)}")
-        val session = connection.startBoundExecSession(buildCdCommand(command, projectPath, execution), execution?.sshIdentity)
+        val session = target.startBoundExecSession(buildCdCommand(command, projectPath, execution, target), execution?.sshIdentity)
         val output = if (unbounded) BoundedOutput.hardCapped(MAX_UNBOUNDED_CHARS) else BoundedOutput()
         var exitCode: Int? = null
+        // Blocking output reads need a cancellation sibling to close the channel before this coroutine can finish.
+        val cancellationCloser = CoroutineScope(currentCoroutineContext()).launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            try { awaitCancellation() } finally { runCatching { session.close() } }
+        }
         try {
             coroutineScope {
                 val watchdog = launch {
@@ -328,6 +306,7 @@ class RemoteSshEngine @Inject constructor(
                 exitCode = session.exitStatus
             }
         } finally {
+            cancellationCloser.cancel()
             runCatching { session.close() }
         }
         FileLogger.v(TAG, "命令完成(远程, 退出码 $exitCode，输出 ${output.totalChars} 字符): ${sanitizeCommandForLog(command)}")
@@ -393,7 +372,7 @@ class RemoteSshEngine @Inject constructor(
      *  注入 GIT_CONFIG_GLOBAL 指向 App 管理的 ~/.aharou/gitconfig：
      *  仅当用户开启「自动注入」时该文件存在（含 include 用户全局配置 + includeIf 限定工作区根），
      *  文件不存在时 git 静默跳过——不影响用户在服务器上手动 git。 */
-    private fun buildCdCommand(command: String, projectPath: String?, execution: ExecutionBinding? = null): String {
+    private fun buildCdCommand(command: String, projectPath: String?, execution: ExecutionBinding?, targetConnection: RemoteSshConnection): String {
         val prefix = "export GIT_CONFIG_GLOBAL=\"\$HOME/.aharou/gitconfig\"; "
         if (execution != null) return prefix + "cd ${shellQuote(execution.executionRoot)} || exit 1; " + command
         if (projectPath == null) return prefix + command
@@ -403,7 +382,7 @@ class RemoteSshEngine @Inject constructor(
         // 目标必须换算成**服务器上的路径**：projectPath 是本地工作区路径（/data/data/.../projects/x），
         // 服务器上没有那个目录，照搬会让每条命令都 exit 1。规则：remoteWorkspacePath/<工作区目录名>，
         // 不存在就建（首次连上去时远程还没这套目录）。
-        val target = connection.remoteWorkspaceFor(projectPath)
+        val target = targetConnection.remoteWorkspaceFor(projectPath)
         val mk = if (target != null) "mkdir -p ${shellQuote(target)} 2>/dev/null; " else ""
         val cdTarget = shellQuote(target ?: projectPath)
         return prefix + mk +

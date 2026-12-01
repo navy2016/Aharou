@@ -34,7 +34,14 @@ class WorktreeManager @Inject constructor(
     class PreparationException(val stage: String, cause: Throwable) : IOException(
         "Worktree preparation failed at $stage; the original workspace was not used. ${cause.javaClass.simpleName}: ${cause.message.orEmpty()}", cause)
 
-    suspend fun prepare(ownerId: String, parent: ExecutionBinding): Prepared = withContext(Dispatchers.IO) {
+    suspend fun prepare(ownerId: String, parent: ExecutionBinding, writePaths: Set<String>? = null): Prepared =
+        prepareWorkspace(ownerId, parent, writePaths, null)
+
+    suspend fun preparePipeline(ownerId: String, parentId: String, parent: ExecutionBinding): Prepared =
+        prepareWorkspace(ownerId, parent, null, parentId)
+
+    private suspend fun prepareWorkspace(ownerId: String, parent: ExecutionBinding, writePaths: Set<String>?,
+        parentId: String?): Prepared = withContext(Dispatchers.IO) {
         val id = UUID.randomUUID().toString()
         val isLocal = parent.mode != ExecutionMode.REMOTE_SSH.name
         val provisionalPool = if (isLocal) File(context.filesDir, "agent-worktrees").absolutePath
@@ -45,7 +52,8 @@ class WorktreeManager @Inject constructor(
             mountRoot = if (isLocal) provisionalPool else null)
         var stage = "record_preparing"
         try {
-            executions.attach(ownerId, binding, SessionExecutionEntity.PREPARING)
+            if (parentId == null) executions.attach(ownerId, binding, SessionExecutionEntity.PREPARING, writePaths)
+            else executions.attachPipeline(ownerId, parentId, binding)
             stage = "validate_parent"
             executions.validate(parent)
             stage = "resolve_repository"
@@ -71,15 +79,7 @@ class WorktreeManager @Inject constructor(
                 stage = "create_worktree"
                 command("git -C ${shellQuote(repo)} worktree add -b ${shellQuote(branch)} ${shellQuote(destination)} ${shellQuote(metadata[2])}", preparing)
                 stage = "verify_head"
-                val checkout = command("git rev-parse --path-format=absolute --show-toplevel --git-common-dir HEAD && git symbolic-ref HEAD", binding).lines()
-                if (checkout.size != 4) throw IOException("Cannot resolve prepared worktree Git metadata")
-                if (checkout[2] != metadata[2]) throw IOException("Prepared worktree HEAD mismatch: actual=${checkout[2]} expected=${metadata[2]}")
-                if (checkout[3] != "refs/heads/$branch") throw IOException("Prepared worktree branch mismatch: actual=${checkout[3]} expected=refs/heads/$branch")
-                val childMapper = if (isLocal) paths.forExecution(binding, profile) else null
-                val actualRoot = childMapper?.resolveFile(checkout[0], destination)?.canonicalPath ?: checkout[0]
-                val actualCommon = childMapper?.resolveFile(checkout[1], destination)?.canonicalPath ?: checkout[1]
-                if (actualRoot != destination || actualCommon != common)
-                    throw IOException("Prepared worktree path mismatch: root=$actualRoot expectedRoot=$destination common=$actualCommon expectedCommon=$common")
+                verifyCheckout(binding, metadata[2])
                 dirty
             }
             stage = "validate_execution"
@@ -96,6 +96,44 @@ class WorktreeManager @Inject constructor(
             FileLogger.e("WorktreeManager", "failed stage=$stage owner=$ownerId execution=$id mode=${binding.mode} profile=${binding.profileId} root=${binding.executionRoot} repository=${binding.gitRepositoryRoot} common=${binding.gitCommonDir} branch=$branch base=${binding.baseCommit}", error)
             throw PreparationException(stage, error)
         }
+    }
+
+    suspend fun revalidate(sessionId: String, executionId: String): ExecutionBinding = withContext(Dispatchers.IO) {
+        executions.revalidate(sessionId, executionId, ::verifyRevalidation)
+    }
+
+    suspend fun revalidatePipeline(parentId: String, ownerId: String, executionId: String,
+        requireIdle: suspend () -> Unit): ExecutionBinding = withContext(Dispatchers.IO) {
+        executions.revalidatePipeline(parentId, ownerId, executionId) { binding, preparing ->
+            requireIdle()
+            verifyRevalidation(binding, preparing)
+            requireIdle()
+        }
+    }
+
+    private suspend fun verifyRevalidation(binding: ExecutionBinding, preparing: Boolean) {
+        if (binding.branch.isNullOrBlank() || binding.gitRepositoryRoot.isNullOrBlank() || binding.gitCommonDir.isNullOrBlank())
+            throw IOException("Worktree preparation metadata is incomplete")
+        val base = binding.baseCommit?.takeIf { it.matches(Regex("[0-9a-fA-F]{40,64}")) }
+            ?: throw IOException("Worktree preparation base is missing")
+        locks.withLock("git\u0000${binding.sshIdentity.orEmpty()}\u0000${binding.gitCommonDir}") {
+            verifyCheckout(binding, base.takeIf { preparing })
+            executions.validate(binding)
+        }
+    }
+
+    private suspend fun verifyCheckout(binding: ExecutionBinding, expectedHead: String?) {
+        val checkout = command("git rev-parse --path-format=absolute --show-toplevel --git-common-dir HEAD && git symbolic-ref HEAD", binding).lines()
+        if (checkout.size != 4) throw IOException("Cannot resolve prepared worktree Git metadata")
+        if (expectedHead != null && checkout[2] != expectedHead)
+            throw IOException("Prepared worktree HEAD mismatch: actual=${checkout[2]} expected=$expectedHead")
+        if (checkout[3] != "refs/heads/${binding.branch}")
+            throw IOException("Prepared worktree branch mismatch: actual=${checkout[3]} expected=refs/heads/${binding.branch}")
+        val mapper = if (binding.mode == ExecutionMode.LOCAL_PROOT.name) paths.forExecution(binding, profiles.forExecution(binding)) else null
+        val actualRoot = mapper?.resolveFile(checkout[0], binding.executionRoot)?.canonicalPath ?: checkout[0]
+        val actualCommon = mapper?.resolveFile(checkout[1], binding.executionRoot)?.canonicalPath ?: checkout[1]
+        if (actualRoot != binding.executionRoot || actualCommon != binding.gitCommonDir)
+            throw IOException("Prepared worktree path mismatch: root=$actualRoot expectedRoot=${binding.executionRoot} common=$actualCommon expectedCommon=${binding.gitCommonDir}")
     }
 
     private suspend fun command(command: String, binding: ExecutionBinding): String {

@@ -1,9 +1,11 @@
 package com.aharou.feature.agent.domain.subagent
 
-import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * 子代理写路径租约：`task` 派发子代理时可声明它允许写的路径，
@@ -14,85 +16,86 @@ import kotlinx.coroutines.sync.withLock
  */
 @Singleton
 class SubAgentWriteLease @Inject constructor() {
-    private val leases = ConcurrentHashMap<String, Set<String>>()
-    private val resources = ConcurrentHashMap<String, Set<String>>()
-    private val claimLock = kotlinx.coroutines.sync.Mutex()
+    // EventBus 在同一锁内改变活跃集合，避免“冲突检查通过”与“另一轮开始”交错。
+    internal val coordinationLock = Any()
+    private data class Lease(val paths: Set<String>, val keys: Set<String>?)
+    private class Grant(val lease: Lease)
+    private val leases = mutableMapOf<String, Lease>()
+    // 待提交范围只参与冲突占用，不参与文件工具的授权；持久化成功才成为有效租约。
+    private val pending = mutableMapOf<String, Grant>()
 
-    suspend fun claim(sessionId: String, paths: Set<String>, keys: Set<String>?, activeIds: Set<String>): String? = claimLock.withLock {
+    fun claim(sessionId: String, paths: Set<String>, keys: Set<String>?, activeIds: Set<String>): String? = synchronized(coordinationLock) {
+        check(!pending.containsKey(sessionId)) { "Write scope update is still in progress" }
         val conflict = conflictFor(sessionId, paths, activeIds, keys)
-        if (conflict == null) register(sessionId, paths, keys)
+        if (conflict == null) leases[sessionId] = Lease(paths.toSet(), keys?.toSet())
         conflict
     }
 
-    suspend fun grantIfAvailable(sessionId: String, paths: Set<String>, keys: Set<String>, activeIds: Set<String>,
-        persist: suspend (Set<String>) -> Unit): String? = claimLock.withLock {
-        val conflict = conflictFor(sessionId, paths, activeIds, keys)
-        if (conflict == null) {
-            persist(leases[sessionId].orEmpty() + paths)
-            grant(sessionId, paths, keys)
+    /** 追加范围与已声明范围合并；只读空集仍受约束，成功落库后才允许文件工具使用新范围。 */
+    suspend fun grantIfAvailable(sessionId: String, paths: Set<String>, keys: Set<String>, activeIds: () -> Set<String>,
+        persist: suspend (Set<String>) -> Unit): String? {
+        currentCoroutineContext().ensureActive()
+        val grant = synchronized(coordinationLock) {
+            check(!pending.containsKey(sessionId)) { "Write scope update is still in progress" }
+            val conflict = conflictFor(sessionId, paths, activeIds(), keys)
+            if (conflict != null) return conflict
+            val previous = leases[sessionId]
+            val mergedKeys = if (previous != null && previous.keys == null) null else previous?.keys.orEmpty() + keys
+            Grant(Lease(previous?.paths.orEmpty() + paths, mergedKeys)).also { pending[sessionId] = it }
         }
-        conflict
+        try {
+            // 数据库已提交时，即使调用者恰好取消，也要同步内存；期间不持协调锁。
+            // 删除会撤销这次 Grant 的身份，迟到的落库完成不能把已删除租约重新登记。
+            withContext(NonCancellable) {
+                persist(grant.lease.paths)
+                synchronized(coordinationLock) {
+                    check(pending[sessionId] === grant) { "Write scope owner was removed during persistence" }
+                    leases[sessionId] = grant.lease
+                    pending.remove(sessionId)
+                }
+            }
+        } finally {
+            synchronized(coordinationLock) { if (pending[sessionId] === grant) pending.remove(sessionId) }
+        }
+        currentCoroutineContext().ensureActive()
+        return null
     }
 
-    fun register(sessionId: String, paths: Set<String>, resourceKeys: Set<String>? = null) {
-        if (leases.size > MAX_ENTRIES) { leases.clear(); resources.clear() }
-        leases[sessionId] = paths
-        if (resourceKeys != null) resources[sessionId] = resourceKeys else resources.remove(sessionId)
+    fun register(sessionId: String, paths: Set<String>, resourceKeys: Set<String>? = null) =
+        restore(sessionId, paths, resourceKeys)
+
+    // resolve 可能在追加落库前读到旧范围，不能覆盖正在提交的更新。
+    fun restore(sessionId: String, paths: Set<String>?, resourceKeys: Set<String>?) = synchronized(coordinationLock) {
+        if (sessionId !in pending) {
+            if (paths == null) leases.remove(sessionId) else leases[sessionId] = Lease(paths.toSet(), resourceKeys?.toSet())
+        }
+        Unit
     }
 
-    fun release(sessionId: String) {
+    fun release(sessionId: String) = synchronized(coordinationLock) {
         leases.remove(sessionId)
-        resources.remove(sessionId)
+        pending.remove(sessionId)
+        Unit
     }
 
-    /**
-     * 运行期追加可写路径（与已声明的合并，不是覆盖），返回合并后的完整集合。
-     *
-     * 给「派发时把路径猜窄了、子代理写到租约外被拦」兜底：主会话收到求助后追加即可，
-     * 不必重派一个同样的任务（重派还要再烧一遍上下文）。
-     */
-    fun grant(sessionId: String, paths: Set<String>, resourceKeys: Set<String>? = null): Set<String> {
-        val merged = (leases[sessionId].orEmpty() + paths).toSet()
-        if (leases.size > MAX_ENTRIES && !leases.containsKey(sessionId)) leases.clear()
-        leases[sessionId] = merged
-        if (resourceKeys != null) resources[sessionId] = resources[sessionId].orEmpty() + resourceKeys
-        return merged
-    }
+    fun isUpdating(sessionId: String): Boolean = synchronized(coordinationLock) { sessionId in pending }
 
-    /**
-     * 追加的写范围是否与**其它**仍在运行的租约重叠（不含 [sessionId] 自己）。
-     * 运行期追加要过这道检查，规则与派发时一致。
-     */
+    /** 已结束的会话保留权限但不占写资源；尚未提交的追加操作单独保留冲突占用。 */
     fun conflictFor(sessionId: String, writePaths: Set<String>, activeSessionIds: Set<String>, resourceKeys: Set<String>? = null): String? =
-        leases.entries.firstOrNull { (id, existing) ->
-            val keys = resourceKeys ?: resources[sessionId]
-            id != sessionId && id in activeSessionIds && overlaps(writePaths, existing, keys, resources[id])
-        }?.key
+        synchronized(coordinationLock) {
+            val keys = resourceKeys ?: leases[sessionId]?.keys
+            (activeSessionIds + pending.keys).firstOrNull { id ->
+                val other = pending[id]?.lease ?: leases[id]
+                id != sessionId && other != null && overlaps(writePaths, other.paths, keys, other.keys)
+            }
+        }
 
-    /** 该会话声明的可写路径；未登记（主会话、或派发时未声明）返回 null 表示不限制。 */
-    fun pathsFor(sessionId: String?): Set<String>? = sessionId?.let { leases[it] }
-
-    /**
-     * 新派发的写租约是否与**仍在运行**的租约重叠（同一时刻两个子代理写同一处会互相踩）。
-     * 只读租约（空集）不参与冲突；`*` 与任何会写的租约互斥。
-     *
-     * 只看活跃集合：已结束但未显式 stop 的子代理不再算冲突，它们的租约保留不释放——
-     * 被后续消息重新唤醒时会话仍受同一份写范围约束。
-     *
-     * @return 冲突的会话 id；null 表示无冲突。
-     */
-    fun conflictingSession(writePaths: Set<String>, activeSessionIds: Set<String>, resourceKeys: Set<String>? = null): String? = leases.entries
-        .firstOrNull { (id, existing) -> id in activeSessionIds && overlaps(writePaths, existing, resourceKeys, resources[id]) }
-        ?.key
+    /** null 表示未声明（不限制），空集表示只读；返回的集合不随后续登记原地变化。 */
+    fun pathsFor(sessionId: String?): Set<String>? = synchronized(coordinationLock) { sessionId?.let { leases[it]?.paths } }
 
     private fun overlaps(a: Set<String>, b: Set<String>, aKeys: Set<String>?, bKeys: Set<String>?): Boolean =
         if (aKeys == null || bKeys == null) WriteLease.overlaps(a, b) else
             aKeys.any { x -> bKeys.any { y -> x == y || x.startsWith(y.trimEnd('/') + "/") || y.startsWith(x.trimEnd('/') + "/") } }
-
-    private companion object {
-        /** 兜底上限：子会话 id 不会复用，正常路径走 release；超限时整体清空避免无限累积。 */
-        const val MAX_ENTRIES = 200
-    }
 }
 
 /** 写路径租约的判定逻辑，纯函数形式供文件工具调用（工具侧无需再注入租约本体）。 */

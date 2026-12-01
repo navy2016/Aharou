@@ -1,5 +1,7 @@
 package com.aharou.feature.terminal.presentation
 
+import com.aharou.feature.terminal.domain.matchesExecution
+
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -88,7 +90,7 @@ class TerminalViewModel @Inject constructor(
 
     val tabs = combine(localManager.tabs, remoteManager.tabs, modeHolder.mode, execution) { local, remote, mode, binding ->
         val selected = if ((binding?.mode ?: mode.name) == ExecutionMode.REMOTE_SSH.name) remote else local
-        if (binding == null) selected else selected.filter { it.workspacePath == binding.executionRoot }
+        if (binding == null) selected else selected.filter { it.matchesExecution(binding) }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val activeTabId = combine(localManager.activeTabId, remoteManager.activeTabId, tabs, execution, modeHolder.mode) { local, remote, visible, binding, mode ->
         val id = if ((binding?.mode ?: mode.name) == ExecutionMode.REMOTE_SSH.name) remote else local
@@ -126,14 +128,15 @@ class TerminalViewModel @Inject constructor(
         viewModelScope.launch {
             _prepareState.value = PrepareState.Loading
             if (binding?.ready == false) {
-                if (binding.preparationState != "preparing") _prepareState.value = PrepareState.Error(context.getString(R.string.execution_prepare_failed))
+                if (binding.preparationState != "preparing") _prepareState.value = PrepareState.Error(context.getString(
+                    if (binding.preparationState == "interrupted") R.string.execution_prepare_interrupted else R.string.execution_prepare_failed))
                 return@launch
             }
             try {
                 if (binding != null) {
                     executions.validate(binding)
                     val existing = (if (isRemote()) remoteManager.tabs.value else localManager.tabs.value)
-                        .firstOrNull { it.workspacePath == binding.executionRoot }
+                        .firstOrNull { it.matchesExecution(binding) }
                     if (existing != null) activate(existing.id) else {
                         if (isRemote()) remoteManager.createInteractiveTab(binding) else localManager.createInteractiveTab(binding)
                     }

@@ -49,6 +49,7 @@ class GeneralSettingsRepository @Inject constructor(
         val STARTUP_SESSION_MODE_KEY = stringPreferencesKey("startup_session_mode")
         val FIRST_BYTE_TIMEOUT_SEC_KEY = intPreferencesKey("first_byte_timeout_sec")
         val STREAM_IDLE_TIMEOUT_SEC_KEY = intPreferencesKey("stream_idle_timeout_sec")
+        val COMPACTION_TIMEOUT_SEC_KEY = intPreferencesKey("compaction_timeout_sec")
         val MAX_NETWORK_RETRIES_KEY = intPreferencesKey("max_network_retries")
         val ENTER_TO_SEND_KEY = booleanPreferencesKey("enter_to_send")
         val COMPACTION_THRESHOLD_PERCENT_KEY = intPreferencesKey("compaction_threshold_percent")
@@ -165,7 +166,7 @@ class GeneralSettingsRepository @Inject constructor(
         )
     }
 
-    /** 首字超时（秒）；0 表示不限制，未设置时回退到 300 秒。 */
+    /** 首字超时（秒）；0 表示不限制，未设置时回退到 120 秒。 */
     val firstByteTimeoutSecFlow: Flow<Int> = context.generalDataStore.data.map {
         (it[FIRST_BYTE_TIMEOUT_SEC_KEY] ?: DEFAULT_FIRST_BYTE_TIMEOUT_SEC).coerceAtLeast(0)
     }
@@ -174,6 +175,17 @@ class GeneralSettingsRepository @Inject constructor(
     val streamIdleTimeoutSecFlow: Flow<Int> = context.generalDataStore.data.map {
         (it[STREAM_IDLE_TIMEOUT_SEC_KEY] ?: DEFAULT_STREAM_IDLE_TIMEOUT_SEC).coerceAtLeast(0)
     }
+
+    /** 一次压缩的总期限；每次启动取快照，0 表示不限制，不与流式首字超时共用。 */
+    val compactionTimeoutSecFlow: Flow<Int> = context.generalDataStore.data.map {
+        (it[COMPACTION_TIMEOUT_SEC_KEY] ?: 120).coerceAtLeast(0)
+    }
+
+    suspend fun setCompactionTimeoutSec(sec: Int) {
+        context.generalDataStore.edit { it[COMPACTION_TIMEOUT_SEC_KEY] = sec.coerceAtLeast(0) }
+    }
+
+    suspend fun compactionTimeoutSec(): Int = compactionTimeoutSecFlow.first()
 
     suspend fun setFirstByteTimeoutSec(sec: Int) {
         context.generalDataStore.edit { it[FIRST_BYTE_TIMEOUT_SEC_KEY] = sec.coerceAtLeast(0) }

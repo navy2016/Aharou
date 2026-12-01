@@ -47,6 +47,23 @@ class TerminalTabTest {
         command = "npm run dev"
     )
 
+    @Test fun remoteTabsWithTheSamePathStillRequireTheSameServerAndExecution() {
+        val binding = com.aharou.feature.agent.domain.execution.ExecutionBinding("execution", "/project", "/same/path", "ssh", "REMOTE_SSH", "server-a")
+        val remote = TerminalTab("ssh-term-1", "shell", mockk(relaxed = true), false, null,
+            workspacePath = binding.executionRoot, executionId = binding.id, sshIdentity = binding.sshIdentity, runState = RunState.Running)
+        assertTrue(remote.matchesExecution(binding))
+        assertFalse(remote.matchesExecution(binding.copy(sshIdentity = "server-b")))
+        assertFalse(remote.matchesExecution(binding.copy(id = "another")))
+        assertEquals(binding.sshIdentity, remote.toTabInfo().sshIdentity)
+        assertEquals(binding.id, remote.toTabInfo().executionId)
+    }
+
+    @Test fun localTabMatchingKeepsItsExistingPathSemantics() {
+        val binding = com.aharou.feature.agent.domain.execution.ExecutionBinding("execution", "/project", "/tree", "local", "LOCAL_PROOT")
+        assertTrue(tab(workspacePath = "/tree").matchesExecution(binding))
+        assertFalse(tab(workspacePath = "/other").matchesExecution(binding))
+    }
+
     // ---------- takeTailLines ----------
 
     @Test

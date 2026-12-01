@@ -5,7 +5,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.aharou.feature.agent.domain.execution.ExecutionBinding
 
-@Entity(tableName = "session_execution_bindings", indices = [Index(value = ["executionId"])])
+@Entity(tableName = "session_execution_bindings", indices = [Index(value = ["executionId"]), Index(value = ["ownerSessionId"])])
 data class SessionExecutionEntity(
     @PrimaryKey val sessionId: String,
     val executionId: String,
@@ -23,15 +23,20 @@ data class SessionExecutionEntity(
     val projectExecutionRoot: String,
     val state: String,
     val createdAt: Long,
-    val writePaths: String? = null
+    val writePaths: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "'session'") val ownerKind: String = SESSION,
+    @androidx.room.ColumnInfo(defaultValue = "NULL") val ownerSessionId: String? = sessionId
 ) {
     fun binding(): ExecutionBinding = ExecutionBinding(executionId, projectRoot, executionRoot, profileId,
         mode, sshIdentity, isolation, baseCommit, branch, gitRepositoryRoot, gitCommonDir, mountRoot, projectExecutionRoot, state == READY, state)
 
     companion object {
+        const val SESSION = "session"
+        const val PIPELINE = "pipeline"
         const val PREPARING = "preparing"
         const val READY = "ready"
         const val FAILED = "failed"
+        const val INTERRUPTED = "interrupted"
 
         fun from(sessionId: String, binding: ExecutionBinding, state: String = READY): SessionExecutionEntity =
             SessionExecutionEntity(sessionId, binding.id, binding.projectRoot, binding.executionRoot,

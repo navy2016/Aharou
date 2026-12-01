@@ -23,6 +23,76 @@ class SessionTurnHandoffTest {
     private val stopping = mutableMapOf<String, CompletableDeferred<Unit>>()
     private val handoff = SessionTurnHandoff(jobs, stopping)
 
+    @Test fun completionInsideFinallyCannotReleaseTheSlot() = runTest {
+        var released = false
+        val job = launch(start = CoroutineStart.LAZY) {
+            try { } finally { released = handoff.complete("session", requireNotNull(currentCoroutineContext()[Job])) }
+        }
+        jobs["session"] = job
+        job.start()
+        job.join()
+        assertFalse(released)
+        assertTrue(handoff.complete("session", job))
+        assertFalse(handoff.complete("session", job))
+    }
+
+    @Test fun immediateCompletionHandsOverExactlyOnce() = runTest {
+        var deliveries = 0
+        val job = launch(start = CoroutineStart.LAZY) { }
+        jobs["session"] = job
+        job.invokeOnCompletion { launch { if (handoff.complete("session", job)) deliveries++ } }
+        job.start()
+        job.join()
+        runCurrent()
+        assertEquals(1, deliveries)
+        assertFalse(handoff.complete("session", job))
+    }
+
+    @Test fun failedOrCancelledJobsHandOverOnlyAfterTheirTail() = runTest {
+        for (cancel in listOf(false, true)) {
+            val tail = CompletableDeferred<Unit>()
+            val job = launch(start = CoroutineStart.LAZY) {
+                try {
+                    if (cancel) awaitCancellation() else runCatching { error("summary failed") }
+                } finally { withContext(NonCancellable) { tail.await() } }
+            }
+            jobs["session"] = job
+            job.start()
+            runCurrent()
+            if (cancel) job.cancel()
+            runCurrent()
+            assertFalse(handoff.complete("session", job))
+            tail.complete(Unit)
+            job.join()
+            assertTrue(handoff.complete("session", job))
+        }
+    }
+
+    @Test fun lateCompletionDoesNotRemoveReplacementJob() = runTest {
+        val old = CompletableDeferred<Unit>()
+        val replacement = CompletableDeferred<Unit>()
+        jobs["session"] = old
+        old.complete(Unit)
+        jobs["session"] = replacement
+        assertFalse(handoff.complete("session", old))
+        assertTrue(jobs["session"] === replacement)
+        replacement.complete(Unit)
+    }
+
+    @Test fun completedJobDoesNotRemoveStopOrRestartBarriers() = runTest {
+        val job = CompletableDeferred<Unit>()
+        val stop = CompletableDeferred<Unit>()
+        jobs["session"] = job
+        stopping["session"] = stop
+        job.complete(Unit)
+        assertTrue(handoff.complete("session", job))
+        assertTrue(handoff.isBlocked("session"))
+        stopping.remove("session")
+        stop.complete(Unit)
+        handoff.withRestart("session") { assertTrue(handoff.isBlocked("session")) }
+        assertFalse(handoff.isBlocked("session"))
+    }
+
     @Test fun softStoppedTurnFinishesWithoutASecondCancellation() = runTest {
         val old = CompletableDeferred<Unit>()
         val stop = CompletableDeferred<Unit>()

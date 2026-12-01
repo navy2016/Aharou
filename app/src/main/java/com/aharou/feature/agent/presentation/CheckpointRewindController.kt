@@ -55,7 +55,7 @@ internal class CheckpointRewindController(
         }
     }
 
-    enum class Outcome { DONE, BUSY, UNAVAILABLE, FAILED }
+    enum class Outcome { DONE, NO_FILES, BUSY, UNAVAILABLE, FAILED }
 
     suspend fun execute(
         owner: RewindMenuTarget, option: RewindOption, checkpointId: String?, undoId: String?,
@@ -70,7 +70,13 @@ internal class CheckpointRewindController(
             return row.takeIf { currentSession() == sid }
         }
         return operate(sid) {
-            if (validMessage() == null || !stopTurn(sid)) return@operate Outcome.UNAVAILABLE
+            if (validMessage() == null) return@operate Outcome.UNAVAILABLE
+            if (option == RewindOption.RESTORE_CODE) {
+                val hasSnapshots = manager.hasRewindSnapshots(sid, requireNotNull(checkpointId))
+                if (validMessage() == null) return@operate Outcome.UNAVAILABLE
+                if (!hasSnapshots) return@operate Outcome.NO_FILES
+            }
+            if (!stopTurn(sid)) return@operate Outcome.UNAVAILABLE
             val row = validMessage() ?: return@operate Outcome.UNAVAILABLE
             resetTurn(sid)
             manager.setActiveCheckpointId(sid, null)
@@ -88,7 +94,6 @@ internal class CheckpointRewindController(
                 persistence.rewindConversation(sid, restored.timestamp)
                 if (currentSession() == sid) onFill(restored.content, restored.toUIMessage().attachments)
             }
-            messages.repairSingletonVariantGroups(sid)
             publish(sid, result)
             Outcome.DONE
         }

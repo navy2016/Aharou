@@ -118,6 +118,8 @@
     <string name="settings_first_byte_timeout_desc">Max wait for the first response chunk</string>
     <string name="settings_stream_idle_timeout">Chunk idle timeout</string>
     <string name="settings_stream_idle_timeout_desc">Max wait between response chunks</string>
+    <string name="settings_compaction_timeout">Compaction time limit</string>
+    <string name="settings_compaction_timeout_desc">Total time for preparation, summary blocks, retries and fallbacks. Applies to the next compaction, independently of the first byte timeout.</string>
     <string name="settings_timeout_unlimited">Unlimited</string>
     <string name="settings_timeout_seconds">%1$d s</string>
     <string name="settings_timeout_input_hint">Seconds; 0 means unlimited</string>
@@ -679,7 +681,15 @@
     <string name="agent_stop_context_exceeded">This request exceeds the model\'s context window. Compact the context or start a new session.</string>
     <string name="agent_input_budget_exceeded">Context exceeds the model input budget. Shorten the input or reduce tool definitions.</string>
     <string name="agent_stop_empty_response">The model returned an empty response with no text and no tool calls. This can be an upstream gateway glitch or an over-long context; retry once, or compact the context first.</string>
-    <string name="chat_context_usage_estimated">Estimated input budget usage: %1$d%%</string>    <string name="agent_context_no_compaction">No compaction needed (too few messages)</string>
+    <string name="chat_context_usage_estimated">Estimated input budget usage: %1$d%%</string>
+    <string name="chat_context_usage_unknown">Context usage is not estimated yet; the dashed ring does not indicate zero usage</string>
+    <string name="agent_context_no_compaction">No material needs summarizing, or the summary did not reduce context usage</string>
+    <string name="agent_context_temporarily_trimmed">The outgoing context was temporarily reduced. Original records are retained; no new summary was saved.</string>
+    <string name="agent_compaction_timeout">Compaction timed out. Increase the compaction time limit in preferences or choose a faster compaction model.</string>
+    <string name="agent_compaction_sources_changed">History or the selected answer changed during compaction. The outdated summary was discarded and current history retained.</string>
+    <string name="agent_compaction_archive_unavailable">An original message archive is missing or damaged. No new summary was saved; available records are retained.</string>
+    <string name="agent_compaction_material_incomplete">Compaction material or message positions are not fully saved yet. Retry after the current turn finishes.</string>
+    <string name="agent_compaction_internal_error">Context compaction did not finish. Retry later or check the diagnostic log.</string>
     <string name="agent_compaction_failed">Compaction failed: %1$s</string>
     <!-- About -->
     <string name="about_version">Version</string>
@@ -787,6 +797,7 @@
 
     <!-- Backup ViewModel -->
     <string name="backup_export_failed">Export failed</string>
+    <string name="backup_chat_source_unavailable">Source archives required by a chat summary are missing, damaged, or inconsistent with the messages. Export was not completed. Check the affected conversations and try again.</string>
     <string name="backup_wrong_password">Wrong backup password, or the encrypted backup file is corrupted. If the backup is not encrypted, leave the password empty</string>
     <string name="backup_import_failed">Import failed</string>
     <string name="backup_content_corrupted">Backup content is corrupted and cannot be read</string>
@@ -1757,7 +1768,16 @@
     <string name="subagent_max_running">Concurrency limit</string>
     <string name="subagent_max_running_hint">Max subagents running at the same time, %1$d to %2$d, shared by the whole app. Set to 0 to disable new launches and reawakening without interrupting running turns.</string>
     <string name="subagent_concurrency_disabled">0 (disabled)</string>
-    <string name="execution_prepare_failed">Execution workspace preparation failed. The original project was not used. Check the environment and create a new task.</string>
+    <string name="execution_prepare_failed">Execution workspace preparation failed. Revalidate the existing worktree in its original chat before continuing.</string>
+    <string name="execution_prepare_interrupted">Execution workspace preparation was interrupted. The directory and branch are preserved. Revalidate before continuing.</string>
+    <string name="execution_preparing">Preparing execution workspace</string>
+    <string name="execution_ready">Execution workspace is ready</string>
+    <string name="pipeline_workspaces">Pipeline worktrees (%1$d)</string>
+    <string name="pipeline_revalidate_success">Pipeline worktree validated. Tasks were not resumed and the current chat execution directory was not changed.</string>
+    <string name="execution_revalidate">Revalidate</string>
+    <string name="execution_revalidating">Validating existing worktree</string>
+    <string name="execution_revalidate_success">The existing worktree is valid. No task was started. Send a message when ready to continue.</string>
+    <string name="execution_revalidate_failed">Worktree validation failed: %1$s</string>
     <string name="execution_shared">Shared execution directory</string>
     <string name="execution_worktree">Independent Git worktree</string>
     <string name="execution_branch">Execution branch: %1$s</string>
@@ -3355,6 +3375,7 @@
     <string name="checkpoint_undo_last_restore">Undo last restore</string>
     <string name="checkpoint_target_unavailable">The rewind target is no longer available. Reopen the checkpoint menu in its conversation.</string>
     <string name="checkpoint_restore_busy">This conversation is regenerating or restoring. Try again when it finishes.</string>
+    <string name="checkpoint_restore_no_files">There are no files to restore. Running tasks and queued messages are unchanged.</string>
     <string name="checkpoint_confirm_rewind_title">Confirm rewind</string>
     <string name="checkpoint_confirm_rewind_body">Rewind to %1$s. Expected: restore %2$d files, skip %3$d. Files are checked again before writing to protect external changes.</string>
     <string name="checkpoint_confirm_rewind_partial">Rewind to %1$s. In the previewed subset only: restore %2$d files, skip %3$d. These are not totals; all files will be checked during restore.</string>

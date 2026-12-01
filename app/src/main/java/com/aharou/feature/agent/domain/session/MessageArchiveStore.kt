@@ -81,6 +81,42 @@ class MessageArchiveStore internal constructor(private val root: File) {
         }
     }
 
+    internal suspend fun restoreCompactionSource(entity: AgentMessageEntity, maxBytes: Int): AgentMessageEntity = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            transform(entity) { field, value, _, _ ->
+                if (field == "toolArgs") return@transform value
+                val match = value?.let { reference(it, field) }
+                if (match == null) value else {
+                    val file = archiveFile(entity, field, match.groupValues[2])
+                    if (field == FIELD_SIGNATURE) readChecked(file, match.groupValues[2]).toString(Charsets.UTF_8)
+                    else readCheckedHead(file, match.groupValues[2], maxBytes)
+                }
+            }
+        }
+    }
+
+    private suspend fun readCheckedHead(file: File, expected: String, maxBytes: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val kept = java.io.ByteArrayOutputStream()
+        var total = 0L
+        file.inputStream().use { input ->
+            val chunk = ByteArray(IO_CHUNK)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = input.read(chunk)
+                if (count < 0) break
+                digest.update(chunk, 0, count)
+                val remaining = (maxBytes - kept.size()).coerceAtLeast(0)
+                kept.write(chunk, 0, minOf(count, remaining))
+                total += count
+            }
+        }
+        if (hex(digest.digest()) != expected) throw IOException("Message archive checksum mismatch")
+        var text = kept.toByteArray().toString(Charsets.UTF_8)
+        while (text.endsWith('\uFFFD')) text = text.dropLast(1)
+        return if (total <= kept.size()) text else text + TRUNCATED_MARKER_PREFIX + "${text.length} chars kept, ${total - kept.size()} bytes omitted]"
+    }
+
     private suspend fun restoreWhole(
         entity: AgentMessageEntity,
         field: String,

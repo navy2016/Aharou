@@ -11,6 +11,15 @@ internal class SessionTurnHandoff(
 ) {
     private val restarting = mutableMapOf<String, CompletableDeferred<Unit>>()
 
+    fun isBlocked(sessionId: String): Boolean = sessionId in stopping || sessionId in restarting
+
+    /** 完成回调可能晚于新 Job 登记；仅移交仍由本 Job 持有且已结束的槽位。 */
+    fun complete(sessionId: String, job: Job): Boolean {
+        if (!job.isCompleted || jobs[sessionId] !== job) return false
+        jobs.remove(sessionId)
+        return true
+    }
+
     suspend fun <T> withRestart(sessionId: String, block: suspend (Deferred<Unit>) -> T): T? {
         if (sessionId in restarting) return null
         val ticket = CompletableDeferred<Unit>()

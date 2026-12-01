@@ -1,6 +1,6 @@
 package com.aharou.feature.workspace.domain.remote.sftp
 
-import com.aharou.feature.agent.domain.container.SshHostKeyVerifier
+import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import com.aharou.feature.agent.domain.container.SshPrivateKeyStore
 import com.aharou.feature.workspace.domain.remote.RemoteAuth
 import com.aharou.feature.workspace.domain.remote.RemoteFileInfo
@@ -17,7 +17,7 @@ import net.schmizz.sshj.userauth.password.PasswordUtils
 import java.io.File
 
 class SftpSyncClient(
-    private val hostKeyVerifier: SshHostKeyVerifier,
+    private val hostKeyVerifier: HostKeyVerifier,
     private val privateKeyStore: SshPrivateKeyStore
 ) : RemoteSyncClient {
 

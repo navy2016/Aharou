@@ -2,6 +2,7 @@ package com.aharou.feature.agent.domain.workflow
 
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.memory.MemoryDigestWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -22,6 +23,11 @@ internal suspend fun recordCompactionDone(
 ) {
     FileLogger.i("ContextCompactor", "上下文压缩完成：$blockCount 块，压缩后 $tokens tokens")
     if (sessionId == null) return
-    runCatching { withContext(Dispatchers.IO) { writer.writeDigest(summary, sessionId) } }
-        .onFailure { FileLogger.w("ContextCompactor", "压缩摘要写入记忆失败：${it.message}") }
+    try {
+        withContext(Dispatchers.IO) { writer.writeDigest(summary, sessionId) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        FileLogger.w("ContextCompactor", "Compaction digest failed: ${e.javaClass.simpleName}")
+    }
 }

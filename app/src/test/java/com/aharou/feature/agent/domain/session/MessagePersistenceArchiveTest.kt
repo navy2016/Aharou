@@ -1,113 +1,99 @@
 package com.aharou.feature.agent.domain.session
 
-import com.aharou.feature.agent.data.local.dao.AgentMessageDao
-import com.aharou.feature.agent.data.local.dao.toHistoryRow
+import android.app.Application
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.aharou.feature.agent.data.local.database.AgentDatabase
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
+import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.presentation.MessageRole
-import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
-import io.mockk.slot
 import kotlinx.coroutines.test.runTest
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
+import org.junit.After
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
 import java.io.File
 
+@RunWith(AndroidJUnit4::class)
+@Config(application = Application::class)
 class MessagePersistenceArchiveTest {
-    @get:Rule
-    val temporaryFolder = TemporaryFolder()
+    @get:Rule val temporaryFolder = TemporaryFolder()
+    private lateinit var database: AgentDatabase
+    private val dao get() = database.agentMessageDao()
 
-    private val dao = mockk<AgentMessageDao>(relaxed = true)
-    private val database = mockk<AgentDatabase>(relaxed = true)
-
+    @Before fun setUp() {
+        database = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), AgentDatabase::class.java).build()
+    }
+    @After fun tearDown() { database.close() }
     private fun persistence(store: MessageArchiveStore) = MessagePersistenceUseCase(dao, database, store)
+    private fun entity(id: String, role: MessageRole, timestamp: Long) = AgentMessageEntity(id, "session", role.name, "long".repeat(60_000), timestamp)
 
-    private fun entity(id: String, role: MessageRole, timestamp: Long) = AgentMessageEntity(
-        id = id,
-        sessionId = "session",
-        role = role.name,
-        content = "long".repeat(60_000),
-        timestamp = timestamp
-    )
-
-    @Test
-    fun persistedContentAndReasoningRemainCompleteAfterHistoryReload() = runTest {
+    @Test fun persistedContentAndReasoningRemainCompleteAfterHistoryReload() = runTest {
+        database.chatSessionDao().upsert(ChatSessionEntity("session", "title", 0, 0))
         val store = MessageArchiveStore(File(temporaryFolder.root, "archive"))
-        val saved = slot<AgentMessageEntity>()
-        coEvery { dao.insert(capture(saved)) } returns Unit
-        val useCase = persistence(store)
         val content = "content".repeat(50_000)
         val reasoning = "reasoning".repeat(50_000)
-        useCase.persist("session", MessageRole.ASSISTANT, content, id = "message", reasoning = reasoning)
-        assertTrue(saved.captured.content.toByteArray().size <= MessagePersistenceUseCase.MAX_CONTENT_BYTES)
-        assertTrue(requireNotNull(saved.captured.reasoning).toByteArray().size <= MessagePersistenceUseCase.MAX_CONTENT_BYTES)
-        coEvery { dao.getHistoryRowsBySessionOnce("session") } returns listOf(saved.captured.toHistoryRow())
+        persistence(store).persist("session", MessageRole.ASSISTANT, content, id = "message", reasoning = reasoning)
+        val saved = requireNotNull(dao.getMessageById("message"))
+        assertTrue(saved.content.toByteArray().size <= MessagePersistenceUseCase.MAX_CONTENT_BYTES)
+        assertTrue(requireNotNull(saved.reasoning).toByteArray().size <= MessagePersistenceUseCase.MAX_CONTENT_BYTES)
         val reloaded = persistence(MessageArchiveStore(File(temporaryFolder.root, "archive")))
-        assertEquals(content, reloaded.restore(saved.captured).content)
-        assertEquals(reasoning, reloaded.restore(saved.captured).reasoning)
+        assertEquals(content, reloaded.restore(saved).content)
+        assertEquals(reasoning, reloaded.restore(saved).reasoning)
         val history = reloaded.buildHistory("session", "[running]").single() as AgentMessage.AssistantMessage
         assertEquals(content, history.content)
         assertEquals(reasoning, history.reasoning)
     }
 
-    @Test
-    fun updateContentPreservesOldSnapshotAndStoresBoundedNewSnapshot() = runTest {
+    @Test fun updateContentPreservesOldSnapshotAndStoresBoundedNewSnapshot() = runTest {
         val store = MessageArchiveStore(File(temporaryFolder.root, "archive"))
         val original = entity("message", MessageRole.ASSISTANT, 1)
         val old = store.prepareForStorage(original)
-        coEvery { dao.getMessageById("message") } returns old
-        val savedContent = slot<String>()
-        coEvery { dao.updateMessageContent("message", capture(savedContent)) } returns Unit
+        dao.insert(old)
         val replacement = "new".repeat(100_000)
         persistence(store).updateContent("message", replacement)
-        assertTrue(savedContent.captured.toByteArray().size <= MessagePersistenceUseCase.MAX_CONTENT_BYTES)
-        assertEquals(replacement, store.restore(old.copy(content = savedContent.captured)).content)
+        val saved = requireNotNull(dao.getMessageById("message"))
+        assertTrue(saved.content.toByteArray().size <= MessagePersistenceUseCase.MAX_CONTENT_BYTES)
+        assertEquals(replacement, store.restore(saved).content)
         assertEquals(original, store.restore(old))
     }
 
-    @Test
-    fun deletingUserAlsoDeletesLaterRowsAndTheirArchives() = runTest {
+    @Test fun deletingUserAlsoDeletesLaterRowsAndTheirArchives() = runTest {
         val store = mockk<MessageArchiveStore>(relaxed = true)
-        val user = entity("user", MessageRole.USER, 1)
-        val response = entity("assistant", MessageRole.ASSISTANT, 2)
-        coEvery { dao.getMessageById("user") } returns user
-        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf(user, response)
+        dao.insertAll(listOf(entity("user", MessageRole.USER, 1), entity("assistant", MessageRole.ASSISTANT, 2)))
         persistence(store).deleteMessage("user")
-        coVerify(exactly = 1) { dao.deleteMessagesAfterTimestamp("session", 1) }
-        coVerify(exactly = 1) { dao.deleteMessageById("user") }
+        assertTrue(dao.getMessagesBySessionOnce("session").isEmpty())
         coVerify(exactly = 1) { store.deleteMessage("session", "user") }
         coVerify(exactly = 1) { store.deleteMessage("session", "assistant") }
     }
 
-    @Test
-    fun rewindDeletesOlderSummaryAndMarkerArchivesButPreservesEarlierMessages() = runTest {
+    @Test fun rewindPreservesEarlierSummaryAndItsArchives() = runTest {
         val store = mockk<MessageArchiveStore>(relaxed = true)
-        val kept = entity("kept", MessageRole.USER, 1)
-        val summary = entity("summary", MessageRole.ASSISTANT, 2).copy(isContextSummary = true)
-        val marker = entity("marker", MessageRole.USER, 3).copy(isCompactionMarker = true)
-        val removed = entity("removed", MessageRole.ASSISTANT, 4)
-        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf(kept, summary, marker, removed)
+        val kept = entity("kept", MessageRole.USER, 1).copy(isCompacted = true, compactedBySummaryId = "summary")
+        val marker = entity("marker", MessageRole.USER, 2).copy(isCompactionMarker = true)
+        val summary = entity("summary", MessageRole.ASSISTANT, 3).copy(isContextSummary = true)
+        dao.insertAll(listOf(kept, marker, summary, entity("removed", MessageRole.ASSISTANT, 4)))
         persistence(store).rewindConversation("session", 4)
-        coVerify(exactly = 1) { dao.rewindConversation("session", 4) }
+        assertEquals(listOf("kept", "marker", "summary"), dao.getMessagesBySessionOnce("session").map { it.id })
         coVerify(exactly = 0) { store.deleteMessage("session", "kept") }
-        coVerify(exactly = 1) { store.deleteMessage("session", "summary") }
-        coVerify(exactly = 1) { store.deleteMessage("session", "marker") }
+        coVerify(exactly = 0) { store.deleteMessage("session", "summary") }
+        coVerify(exactly = 0) { store.deleteMessage("session", "marker") }
         coVerify(exactly = 1) { store.deleteMessage("session", "removed") }
     }
 
-    @Test
-    fun deletingFromTimestampOnlyRemovesArchivesForDeletedRows() = runTest {
+    @Test fun deletingFromTimestampOnlyRemovesArchivesForDeletedRows() = runTest {
         val store = mockk<MessageArchiveStore>(relaxed = true)
-        val user = entity("user", MessageRole.USER, 1)
-        val response = entity("assistant", MessageRole.ASSISTANT, 2)
-        coEvery { dao.getMessagesBySessionOnce("session") } returns listOf(user, response)
+        dao.insertAll(listOf(entity("user", MessageRole.USER, 1), entity("assistant", MessageRole.ASSISTANT, 2)))
         persistence(store).deleteMessagesFromTimestamp("session", 2)
-        coVerify(exactly = 1) { dao.deleteMessagesFromTimestamp("session", 2) }
+        assertEquals(listOf("user"), dao.getMessagesBySessionOnce("session").map { it.id })
         coVerify(exactly = 0) { store.deleteMessage("session", "user") }
         coVerify(exactly = 1) { store.deleteMessage("session", "assistant") }
     }

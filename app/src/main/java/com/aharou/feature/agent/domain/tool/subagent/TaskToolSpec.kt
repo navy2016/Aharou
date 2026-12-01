@@ -15,13 +15,19 @@ internal object TaskToolSpec {
         "action" to ToolParameter(
             name = "action",
             type = ParameterType.STRING,
-            description = "操作类型：create（默认，创建子代理并执行任务）/ send（向子代理发一条消息，可反复发送）/ read（读取子代理的最后输出）/ stop（停止子代理的执行）/ del（删除子代理会话及其消息）/ list（列出当前会话的全部子代理）/ roles（列出可用子代理角色，可按 department、agentQuery 过滤排序，用于查名字后再用 agent 点名）/ team（列出同批队友：同一父会话下的其它子代理及其任务与状态）/ tell（向同批队友发一条消息，配 id 与 message 使用）/ grant（运行期给已派发的子代理追加可写路径：id + writePaths）/ teams（列出团队预设 teams/*.md；给 team 参数看单个预设的阶段与成员；给 workflow 列工作流）/ team_run（按团队预设跑完整流程：team + goal，阶段内并行、阶段间串行；给 workflow 则走多团队逐层流转与驳回）",
+            description = "操作类型：create（默认，创建子代理并执行任务）/ send（向子代理发一条消息，可反复发送）/ read（读取子代理的最后输出）/ revalidate（重新校验已有工作树：id + executionId，只恢复绑定，不启动任务）/ stop（停止子代理的执行）/ del（删除子代理会话及其消息）/ list（列出当前会话的子代理与流水线工作树登记）/ roles（列出可用子代理角色，可按 department、agentQuery 过滤排序，用于查名字后再用 agent 点名）/ team（列出同批队友：同一父会话下的其它子代理及其任务与状态）/ tell（向同批队友发一条消息，配 id 与 message 使用）/ grant（运行期给已派发的子代理追加可写路径：id + writePaths）/ teams（列出团队预设 teams/*.md；给 team 参数看单个预设的阶段与成员；给 workflow 列工作流）/ team_run（按团队预设跑完整流程：team + goal，阶段内并行、阶段间串行；给 workflow 则走多团队逐层流转与驳回）",
             required = false
         ),
         "id" to ToolParameter(
             name = "id",
             type = ParameterType.STRING,
-            description = "子会话 id（read/send/stop/del/tell 必填，取自 task 返回的 id 或 team 名单）",
+            description = "子会话 id（read/revalidate/send/stop/del/tell 使用）；read/revalidate 也接受 list.pipelines 返回的流水线 id，只能操作当前父会话的登记",
+            required = false
+        ),
+        "executionId" to ToolParameter(
+            name = "executionId",
+            type = ParameterType.STRING,
+            description = "revalidate 必填：read/list 返回的执行绑定ID；校验已有目录和登记，不创建、修复或切换工作树",
             required = false
         ),
         "description" to ToolParameter(
@@ -69,7 +75,7 @@ internal object TaskToolSpec {
         "isolation" to ToolParameter(
             name = "isolation",
             type = ParameterType.STRING,
-            description = "执行工作区：shared（默认）继承父任务当前目录；worktree 从父仓库 HEAD 准备独立分支，不带未提交修改。pipeline/team_run 整条流程共用一棵工作树，结束后保留，不自动合并或删除。",
+            description = "执行工作区：shared（默认）继承父任务当前目录；worktree 从父仓库 HEAD 准备独立分支，不带未提交修改。pipeline/team_run 整条流程共用一棵工作树并登记父归属；首层建树前预留名额，后续逐层申请。结束后保留，不自动合并或删除。",
             required = false,
             enum = listOf("shared", "worktree")
         ),

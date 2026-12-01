@@ -431,18 +431,19 @@ class RemoteServerViewModel @Inject constructor(
     }
 
     /** 确认主机密钥：保存指纹并清除确认状态；调用方随后重测即可直接连通。 */
-    fun confirmHostKey() {
-        val pending = _uiState.value.pendingHostKey ?: return
+    fun confirmHostKey(pending: PendingHostKeyConfirmation): Boolean {
+        if (_uiState.value.pendingHostKey !== pending) return false
         repository.confirmHostKey(pending.host, pending.port, pending.fingerprint)
         _uiState.value = _uiState.value.copy(
             pendingHostKey = null,
             hostKeys = remoteSshConnection.savedHostKeys()
         )
+        return true
     }
 
     /** 拒绝主机密钥：清除确认状态，不保存指纹。 */
-    fun rejectHostKey() {
-        _uiState.value = _uiState.value.copy(pendingHostKey = null)
+    fun rejectHostKey(pending: PendingHostKeyConfirmation) {
+        if (_uiState.value.pendingHostKey === pending) _uiState.value = _uiState.value.copy(pendingHostKey = null)
     }
 
     fun listRemoteDirectories(

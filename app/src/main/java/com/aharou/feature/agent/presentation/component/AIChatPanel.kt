@@ -222,6 +222,8 @@ fun AIChatPanel(
     val pendingScroll by viewModel.pendingScrollMessage.collectAsStateWithLifecycle()
 
     val currentSessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
+    val executionState by viewModel.currentSessionExecution.collectAsStateWithLifecycle()
+    val revalidating by viewModel.revalidatingExecutions.collectAsStateWithLifecycle()
     // 软打断后 agentState 立即回到 Idle，但协程仍在后台跑当前这一步；长按强打断的入口要靠它保底。
     val activeAgentSessions by viewModel.activeAgentSessions.collectAsStateWithLifecycle()
     // 工具卡片入场调度：只排本次浏览期间新追加到尾部的 TOOL 消息，逐个错开淡入。
@@ -1376,6 +1378,15 @@ fun AIChatPanel(
             Box(modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = floatingPanelAlpha }) {
                 StatusBanner(state = agentState, onRetry = { viewModel.retryLastFailedRequest() })
             }
+            val execution = executionState.second.takeIf { executionState.first == currentSessionId }
+            ExecutionPreparationBanner(execution, currentSessionId in revalidating) {
+                val owner = currentSessionId
+                if (owner != null && execution != null) viewModel.revalidateExecution(owner, execution.id)
+            }
+            val pipelines by viewModel.pipelineExecutions.collectAsState()
+            PipelineExecutionPanel(currentSessionId, pipelines, revalidating) { row ->
+                currentSessionId?.let { viewModel.revalidateExecution(it, row.executionId, row.sessionId) }
+            }
 
             // 退场动画期间 uploadingCount 已归零，直接读会淡出一个「正在上传 0 个文件」，
             // 与 StatusBanner 同样用非空记忆值兜住退场。
@@ -1553,16 +1564,10 @@ fun AIChatPanel(
                             settingsViewModel?.refreshProviderDashboard(it, context = context, force = true)
                         }
                     },
-                    tokenEstimated = contextUsages[currentSessionId]?.estimated ?: (sessionLastInputTokens <= 0 && currentSessionId != null),
+                    tokenEstimated = contextUsages[currentSessionId]?.estimated ?: true,
                     contextBreakdown = contextUsages[currentSessionId]?.breakdown,
-                    tokenProgress = run {
-                        val contextLimit = activeModelMetadata?.let {
-                            com.aharou.feature.settings.domain.model.ModelContextPolicy.effectiveInputBudget(it)
-                        } ?: 0
-                        val usage = contextUsages[currentSessionId]?.takeIf { sessionLastInputTokens > 0 || isBusy }
-                        if (contextLimit > 0) {
-                            (usage?.inputTokens ?: sessionLastInputTokens).toFloat() / contextLimit
-                        } else 0f
+                    tokenProgress = contextUsages[currentSessionId]?.let { usage ->
+                        if (usage.inputBudget > 0) usage.inputTokens.toFloat() / usage.inputBudget else null
                     },
                     isScrolling = listState.isScrollInProgress,
                     forceOpenModelSheet = onboardingStep == OnboardingStep.SIMULATE_CHOOSE_MODEL,

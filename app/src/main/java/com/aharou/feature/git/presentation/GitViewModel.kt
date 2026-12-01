@@ -157,7 +157,8 @@ class GitViewModel @Inject constructor(
         boundOnce = true
         if (binding?.ready == false) {
             _state.value = GitUiState(loading = binding.preparationState == "preparing", notARepo = true,
-                toast = if (binding.preparationState == "preparing") null else context.getString(R.string.execution_prepare_failed))
+                toast = if (binding.preparationState == "preparing") null else context.getString(
+                    if (binding.preparationState == "interrupted") R.string.execution_prepare_interrupted else R.string.execution_prepare_failed))
             return
         }
         refresh()

@@ -221,6 +221,10 @@ class CheckpointManager @Inject constructor(
         return fileAccess.forExecution(binding).forStrictRead()
     }
 
+    suspend fun hasRewindSnapshots(sessionId: String, targetCheckpointId: String): Boolean = withContext(Dispatchers.IO) {
+        rewindCheckpoints(sessionId, targetCheckpointId).any { checkpointDao.getFileSnapshotsForCheckpoint(it.id).isNotEmpty() }
+    }
+
     /**
      * 将代码回滚到指定 Checkpoint 节点的初始状态。
      *
@@ -341,13 +345,17 @@ class CheckpointManager @Inject constructor(
     private data class SnapshotStep(val executionId: String?, val snapshot: CheckpointFileSnapshotEntity, val access: FileAccessProvider?)
     private data class FilePlan(val before: ByteArray?, val after: ByteArray?, val applies: Boolean)
 
-    private suspend fun snapshotChains(sessionId: String, targetId: String): Map<String, List<SnapshotStep>> {
+    private suspend fun rewindCheckpoints(sessionId: String, targetId: String): List<CheckpointEntity> {
         val checkpoints = checkpointDao.getCheckpointsForSession(sessionId)
         val index = checkpoints.indexOfFirst { it.id == targetId }
         if (index < 0) throw TargetUnavailable()
+        return checkpoints.subList(index, checkpoints.size)
+    }
+
+    private suspend fun snapshotChains(sessionId: String, targetId: String): Map<String, List<SnapshotStep>> {
         val chains = linkedMapOf<String, MutableList<SnapshotStep>>()
         val unbound = mutableListOf<SnapshotStep>()
-        for (cp in checkpoints.subList(index, checkpoints.size).asReversed()) {
+        for (cp in rewindCheckpoints(sessionId, targetId).asReversed()) {
             val snapshots = checkpointDao.getFileSnapshotsForCheckpoint(cp.id)
             if (snapshots.isEmpty()) continue
             val access = try { accessFor(cp.id, sessionId) } catch (e: Exception) {

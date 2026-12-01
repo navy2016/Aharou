@@ -38,6 +38,7 @@ data class BackupSnapshot(
     val maxNetworkRetries: Int = 6,
     val enterToSend: Boolean = false,
     val compactionThresholdPercent: Int = 90,
+    val compactionTimeoutSec: Int = 120,
     val softCompactionThresholdPercent: Int = 55,
     val sendFileMaxSizeMb: Int = 100,
     val deleteExternalWorkspaceSessions: Boolean = false,
@@ -76,6 +77,7 @@ data class BackupMetadata(
     val maxNetworkRetries: Int = 6,
     val enterToSend: Boolean = false,
     val compactionThresholdPercent: Int = 90,
+    val compactionTimeoutSec: Int = 120,
     val softCompactionThresholdPercent: Int = 55,
     val sendFileMaxSizeMb: Int = 100,
     val deleteExternalWorkspaceSessions: Boolean = false,
@@ -119,6 +121,7 @@ fun BackupSnapshot.toMetadata() = BackupMetadata(
     maxNetworkRetries = maxNetworkRetries,
     enterToSend = enterToSend,
     compactionThresholdPercent = compactionThresholdPercent,
+    compactionTimeoutSec = compactionTimeoutSec,
     sendFileMaxSizeMb = sendFileMaxSizeMb,
     deleteExternalWorkspaceSessions = deleteExternalWorkspaceSessions,
     logLevel = logLevel,
@@ -207,7 +210,9 @@ data class ChatSessionDto(
     val isPinned: Boolean = false,
     /** 子代理会话的父会话 id；丢了它恢复后子会话会变成一堆根会话。 */
     val parentId: String? = null,
-    val subagentType: String? = null
+    val subagentType: String? = null,
+    // null identifies older backups that cannot describe the execution requirement.
+    val executionBindingRequired: Boolean? = null
 )
 
 @Serializable

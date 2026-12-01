@@ -56,6 +56,7 @@ private const val EXIT_MARKER_PREFIX = "[command exited: "
 class RemoteTerminalSessionManager @Inject constructor(
     @param:ApplicationContext private val appContext: Context,
     private val connection: RemoteSshConnection,
+    private val executionConnections: com.aharou.feature.agent.domain.container.ExecutionSshConnections,
     private val modeHolder: ExecutionModeHolder,
     private val workspaceRepository: WorkspaceRepository
 ) : TerminalSessionProvider {
@@ -75,17 +76,9 @@ class RemoteTerminalSessionManager @Inject constructor(
     private val idCounter = AtomicInteger(0)
 
     private val monitorScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var backgroundKeepaliveHeld = false
 
-    init {
-        // 离开远程模式时连接会被断开，残留的 shell 标签就是一排点不动的死标签。
-        // 自己收掉而不留给调用方：切换模式的入口不止一处，靠调用方记得关必然漏。
-        monitorScope.launch {
-            // StateFlow 已自带去重，不需要 distinctUntilChanged（对它用该操作符是空操作且已弃用）。
-            modeHolder.mode.collect { m ->
-                if (m != ExecutionMode.REMOTE_SSH) closeAllTabs()
-            }
-        }
-    }
+    // Every shell holds its target connection until exit; changing the selected mode does not own these tabs.
 
     val activeTab: TerminalTab? get() = _tabs.value.firstOrNull { it.id == _activeTabId.value }
 
@@ -96,32 +89,30 @@ class RemoteTerminalSessionManager @Inject constructor(
         modeHolder.currentMode() == ExecutionMode.REMOTE_SSH && connection.isConnected()
 
     /**
-     * 关闭全部远程标签。切离开 REMOTE_SSH 时调：连接断开后这些 shell 通道已失效，
-     * 留在列表里只会在下次切回远程时变成一排点不动的死标签。
+     * 显式关闭全部远程标签，各标签释放自己持有的连接，不由全局模式切换触发。
      * 不向外发 completed 事件：关标签不是「命令跑完」，否则 AI 会收到假的后台完成通知。
      */
     fun closeAllTabs() {
         if (_tabs.value.isEmpty()) return
+        val hadBackground = _tabs.value.any { it.isBackground && it.runState is RunState.Running }
         _tabs.value.forEach { tab -> runCatching { tab.session.finishIfRunning() } }
         _tabs.value = emptyList()
+        if (hadBackground) stopKeepaliveService()
         _activeTabId.value = null
         bumpRevision()
-        FileLogger.i(TAG, "已关闭全部远程终端标签（离开远程模式）")
+        FileLogger.i(TAG, "已关闭全部远程终端标签")
     }
 
-    /** 终端页进入时调用：没有任何标签则建一个交互 shell。幂等。 */
+    /** 终端页进入时只复用所选服务器的交互标签，其他任务的远程标签仍由原会话持有。 */
     suspend fun ensureInitialTab() {
-        if (_tabs.value.isEmpty()) {
-            createInteractiveTab()
-        } else if (_activeTabId.value == null) {
-            _activeTabId.value = _tabs.value.first().id
-        }
+        val identity = connection.config?.executionIdentity()
+        val existing = _tabs.value.firstOrNull { it.executionId == null && it.sshIdentity == identity && it.runState is RunState.Running }
+        if (existing == null) createInteractiveTab() else _activeTabId.value = existing.id
     }
 
     /** 新建一个交互 shell 标签并设为当前。返回新标签 id。 */
     suspend fun createInteractiveTab(execution: ExecutionBinding? = null): String {
         if (execution == null && !ensureRemote()) throw IllegalStateException("非远程模式或 SSH 未连接")
-        if (execution != null && connection.config?.executionIdentity() != execution.sshIdentity) throw java.io.IOException("SSH execution identity changed")
         return openShellTab(command = null, isBackground = false, notify = false, title = null, sourceSessionId = null, execution = execution).also { id ->
             _activeTabId.value = id
             FileLogger.i(TAG, "新建交互远程终端标签 $id")
@@ -136,7 +127,6 @@ class RemoteTerminalSessionManager @Inject constructor(
         workspacePath: String?, execution: ExecutionBinding?
     ): String {
         if (execution == null && !ensureRemote()) throw IllegalStateException("非远程模式或 SSH 未连接")
-        if (execution != null && connection.config?.executionIdentity() != execution.sshIdentity) throw java.io.IOException("SSH execution identity changed")
         val id = openShellTab(
             command,
             isBackground = true,
@@ -166,51 +156,78 @@ class RemoteTerminalSessionManager @Inject constructor(
         execution: ExecutionBinding? = null
     ): String {
         val id = nextId()
+        val wsPath = execution?.executionRoot ?: workspacePath?.takeIf { it.isNotBlank() } ?: workspaceRepository.currentPath()
         // sshj startSession/startShell 走网络 I/O，必须离开主线程，否则 NetworkOnMainThreadException。
         // 但 TerminalSession 构造时会 new Handler()（绑当前线程 Looper），必须在有 Looper 的线程（主线程）构造，
         // 所以只把 sshj channel 建立切到 IO，拿到 shell 句柄后回主线程构造 session。
-        val shell = withContext(Dispatchers.IO) {
-            connection.startBoundShellSession(execution?.sshIdentity).also { it.allocateDefaultPTY() }.startShell()
+        var lease: com.aharou.feature.agent.domain.container.ExecutionSshConnections.Lease? = null
+        var channel: net.schmizz.sshj.connection.channel.direct.Session? = null
+        var backend: SshShellBackend? = null
+        var published = false
+        try {
+            val selectedConfig = if (execution == null) connection.config ?: throw java.io.IOException("SSH is not configured") else null
+            val shell = withContext(Dispatchers.IO) {
+                val held = if (execution != null) executionConnections.acquire(execution) else executionConnections.acquire(requireNotNull(selectedConfig))
+                lease = held
+                val session = held.connection.startBoundShellSession(execution?.sshIdentity)
+                channel = session
+                session.allocateDefaultPTY()
+                session.startShell()
+            }
+            val held = requireNotNull(lease)
+            val shellBackend = SshShellBackend(shell) {
+                // Backend close/exit can race; its release callback is identity guarded and runs once.
+                kotlinx.coroutines.runBlocking { held.release() }
+            }
+            backend = shellBackend
+            val termSession = TerminalSession(TRANSCRIPT_ROWS, AppRemoteSessionClient(), shellBackend)
+            termSession.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
+            // shell 登录后默认在 home，先 cd 到当前工作区，与命令执行链路（RemoteSshEngine.buildCdCommand）保持一致：
+            // 先 cd 真实工作区路径，再在 ~/workspace 指向同一物理目录时才切过去（用户自建同名真实目录时
+            // 不能先 cd ~/workspace，否则命令跑进用户自己的目录，而文件读写走 base/<工作区名>）。
+            if (wsPath.isNotBlank() && wsPath != "/") {
+                val quoted = shellQuote(wsPath.trimEnd('/'))
+                termSession.write(if (execution != null) "cd $quoted || exit 1\n" else
+                    "cd $quoted 2>/dev/null; " +
+                        "if [ \"\$(cd ~/workspace 2>/dev/null && pwd -P)\" = \"\$(pwd -P)\" ]; then cd ~/workspace; fi\n")
+            }
+            if (command != null) {
+                // 命令回显标记优先提供真实退出码；缺标记且通道无 exit-status 时按未知失败收尾。
+                // notify 时 `exit $ec` 让 shell 自然结束触发 onFinished，
+                // 非 notify 时 `exec /bin/sh` 保活供后续复用（与本地 TerminalSessionManager 的三件套一致）。
+                val afterCommand = if (notify) "; exit \$ec" else "; exec /bin/sh"
+                val init = "$command; ec=\$?; echo \"[command exited: \$ec]\"$afterCommand"
+                termSession.write(init + "\n")
+            }
+            val tab = TerminalTab(
+                id = id,
+                title = title ?: id,
+                session = termSession,
+                isBackground = isBackground,
+                command = command,
+                startedAt = System.currentTimeMillis(),
+                notifyOnExit = notify,
+                createdByAgent = createdByAgent,
+                sourceSessionId = sourceSessionId,
+                workspacePath = wsPath,
+                executionId = execution?.id,
+                sshIdentity = execution?.sshIdentity ?: held.connection.config?.executionIdentity(),
+                runState = RunState.Running
+            )
+            addTab(tab)
+            published = true
+            if (_activeTabId.value == null) _activeTabId.value = id
+            if (isBackground && _tabs.value.count { it.isBackground && it.runState is RunState.Running } == 1) startKeepaliveService()
+            if (command != null && notify) monitorBackgroundExit(id)
+            return id
+        } finally {
+            if (!published) {
+                val ownedBackend = backend
+                if (ownedBackend != null) ownedBackend.close() else {
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { runCatching { channel?.close() }; lease?.release() }
+                }
+            }
         }
-        val backend = SshShellBackend(shell)
-        val termSession = TerminalSession(TRANSCRIPT_ROWS, AppRemoteSessionClient(), backend)
-        termSession.updateSize(DEFAULT_COLUMNS, DEFAULT_ROWS)
-        // shell 登录后默认在 home，先 cd 到当前工作区，与命令执行链路（RemoteSshEngine.buildCdCommand）保持一致：
-        // 先 cd 真实工作区路径，再在 ~/workspace 指向同一物理目录时才切过去（用户自建同名真实目录时
-        // 不能先 cd ~/workspace，否则命令跑进用户自己的目录，而文件读写走 base/<工作区名>）。
-        val wsPath = execution?.executionRoot ?: workspacePath?.takeIf { it.isNotBlank() } ?: workspaceRepository.currentPath()
-        if (wsPath.isNotBlank() && wsPath != "/") {
-            val quoted = shellQuote(wsPath.trimEnd('/'))
-            termSession.write(if (execution != null) "cd $quoted || exit 1\n" else
-                "cd $quoted 2>/dev/null; " +
-                    "if [ \"\$(cd ~/workspace 2>/dev/null && pwd -P)\" = \"\$(pwd -P)\" ]; then cd ~/workspace; fi\n")
-        }
-        if (command != null) {
-            // sshj 的 Session.Shell 没有退出状态（SshShellBackend.waitForExit 恒 0），真实退出码只能靠命令
-            // 回显的 `[command exited: N]` 标记解析；notify 时 `exit $ec` 让 shell 自然结束触发 onFinished，
-            // 非 notify 时 `exec /bin/sh` 保活供后续复用（与本地 TerminalSessionManager 的三件套一致）。
-            val afterCommand = if (notify) "; exit \$ec" else "; exec /bin/sh"
-            val init = "$command; ec=\$?; echo \"[command exited: \$ec]\"$afterCommand"
-            termSession.write(init + "\n")
-        }
-        val tab = TerminalTab(
-            id = id,
-            title = title ?: id,
-            session = termSession,
-            isBackground = isBackground,
-            command = command,
-            startedAt = System.currentTimeMillis(),
-            notifyOnExit = notify,
-            createdByAgent = createdByAgent,
-            sourceSessionId = sourceSessionId,
-            workspacePath = wsPath,
-            runState = RunState.Running
-        )
-        addTab(tab)
-        if (_activeTabId.value == null) _activeTabId.value = id
-        if (isBackground) startKeepaliveService()
-        if (command != null && notify) monitorBackgroundExit(id)
-        return id
     }
 
     override fun sendInput(id: String, input: String, appendNewline: Boolean): Boolean {
@@ -344,9 +361,9 @@ class RemoteTerminalSessionManager @Inject constructor(
      * 命令结束的统一收尾：写 RunState、按需停保活、发完成事件（finishedNotified 保证只发一次）。
      * 已非 Running 说明另一条收尾路径已处理，直接返回，避免重复。
      */
-    private fun finalizeTab(tabId: String, exitCode: Int, tail: String? = null) {
-        val current = tab(tabId) ?: return
-        if (current.runState !is RunState.Running) return
+    private suspend fun finalizeTab(tabId: String, exitCode: Int, tail: String? = null) = withContext(Dispatchers.Main) {
+        val current = tab(tabId) ?: return@withContext
+        if (current.runState !is RunState.Running) return@withContext
         current.runState = RunState.Finished(exitCode)
         bumpRevision()
         FileLogger.i(TAG, "远程标签 $tabId 结束 exit=$exitCode")
@@ -366,7 +383,7 @@ class RemoteTerminalSessionManager @Inject constructor(
     }
 
     /**
-     * shell 流 EOF（onFinished）后收尾：sshj 退出码恒 0，真码在命令回显的 `[command exited: N]` 里。
+     * shell 流 EOF（onFinished）后收尾：命令回显的 `[command exited: N]` 优先于通道退出状态。
      * onFinished 与输出 reader 线程存在竞态、标记可能尚未刷进屏幕缓冲，故短暂轮询；仍取不到才用
      * backend 报的退出码兜底（交互标签/异常结束没有标记）。
      */
@@ -412,13 +429,17 @@ class RemoteTerminalSessionManager @Inject constructor(
     }
 
     private fun startKeepaliveService(workspacePath: String? = null) {
+        if (backgroundKeepaliveHeld) return
         // 走 companion 包装：裸 startService 在后台会被系统拒并抛 IllegalStateException，
         // 未捕获会崩在 SSH 回调/监控协程里。
         TerminalKeepaliveService.startSession(appContext, workspacePath?.takeIf { it.isNotBlank() })
+        backgroundKeepaliveHeld = true
         FileLogger.i(TAG, "后台保活 Service 已启动（workspace=$workspacePath）")
     }
 
     private fun stopKeepaliveService(workspacePath: String? = null) {
+        if (!backgroundKeepaliveHeld) return
+        backgroundKeepaliveHeld = false
         TerminalKeepaliveService.stopSession(appContext, workspacePath?.takeIf { it.isNotBlank() })
         FileLogger.i(TAG, "后台保活 Service 已停止")
     }

@@ -43,6 +43,7 @@ class CredentialViewModel @Inject constructor(
     private val gitRepository: GitRepository,
     private val injectSettings: CredentialInjectSettingsRepository,
     private val remoteSshConnection: RemoteSshConnection,
+    private val executionConnections: com.aharou.feature.agent.domain.container.ExecutionSshConnections,
     private val workspaceRepository: WorkspaceRepository,
     private val deviceFlowClient: GitHubDeviceFlowClient,
     @param:ApplicationContext private val context: Context
@@ -296,29 +297,33 @@ class CredentialViewModel @Inject constructor(
 
     /** 用户切换开关：持久化 + 立即注入/撤销。 */
     fun setAutoInject(enabled: Boolean) {
+        val target = remoteSshConnection.config ?: return
         viewModelScope.launch {
-            val key = currentServerKey() ?: return@launch
+            val key = injectSettings.serverKey(target.host, target.port)
             injectSettings.setAutoInject(key, enabled)
-            applyInjection(key, enabled)
+            applyInjection(target, enabled)
             refreshAutoInjectState()
         }
     }
 
     /** 首次询问弹窗选择后调用：标记已询问 + 应用选择。 */
     fun dismissAutoInjectPrompt(enabled: Boolean) {
+        val target = remoteSshConnection.config ?: return
         viewModelScope.launch {
-            val key = currentServerKey() ?: return@launch
+            val key = injectSettings.serverKey(target.host, target.port)
             injectSettings.markAsked(key)
             injectSettings.setAutoInject(key, enabled)
-            applyInjection(key, enabled)
+            applyInjection(target, enabled)
             refreshAutoInjectState()
         }
     }
 
     /** 开启时上传远程注入配置（凭据 + includeIf 限定的 gitconfig），关闭时撤销。 */
-    private suspend fun applyInjection(key: String, enabled: Boolean) {
+    private suspend fun applyInjection(target: com.aharou.feature.agent.domain.container.RemoteConnectionConfig, enabled: Boolean) {
+        val key = injectSettings.serverKey(target.host, target.port)
         if (!enabled) {
-            remoteSshConnection.removeGitCredentialConfig()
+            val lease = executionConnections.acquire(target)
+            try { lease.connection.removeGitCredentialConfig { !injectSettings.isAutoInjectEnabled(key) } } finally { lease.release() }
             return
         }
         // 凭据文件读不到时内存是空表：上传等于把远程服务器上的凭据一起抹掉。
@@ -328,16 +333,16 @@ class CredentialViewModel @Inject constructor(
             return
         }
         val creds = credentialRepository.getAll().first()
-        val workspaceRoot = workspaceRepository.currentPath()
-            .takeIf { it.isNotBlank() && it != "/" }
-            ?: remoteSshConnection.config?.remoteWorkspacePath.orEmpty()
-        remoteSshConnection.uploadGitCredentialConfig(creds, workspaceRoot)
+        val lease = executionConnections.acquire(target)
+        try { lease.connection.uploadGitCredentialConfig(creds, target.remoteWorkspacePath) { injectSettings.isAutoInjectEnabled(key) } }
+        finally { lease.release() }
     }
 
     /** 凭据增删后若当前服务器已开启注入，重新同步到远程。 */
     private suspend fun syncInjectionIfEnabled() {
-        val key = currentServerKey() ?: return
-        if (injectSettings.isAutoInjectEnabled(key)) applyInjection(key, true)
+        val target = remoteSshConnection.config ?: return
+        val key = injectSettings.serverKey(target.host, target.port)
+        if (injectSettings.isAutoInjectEnabled(key)) applyInjection(target, true)
     }
 
     override fun onCleared() {

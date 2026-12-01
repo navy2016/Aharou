@@ -408,8 +408,9 @@ object AgentModule {
     @Singleton
     fun provideRemoteSftpFileAccess(
         connection: RemoteSshConnection,
-        workspaceRepository: WorkspaceRepository
-    ): RemoteSftpFileAccess = RemoteSftpFileAccess(connection, workspaceRepository)
+        workspaceRepository: WorkspaceRepository,
+        executionConnections: com.aharou.feature.agent.domain.container.ExecutionSshConnections
+    ): RemoteSftpFileAccess = RemoteSftpFileAccess(connection, workspaceRepository, executionConnections)
 
     @Provides
     @Singleton

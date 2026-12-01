@@ -85,6 +85,7 @@ import com.aharou.feature.workspace.domain.FileAccessProvider
 import com.aharou.feature.workspace.domain.WorkspacePathMapper
 import com.aharou.feature.workspace.domain.isValidFileEntryName
 import com.aharou.feature.agent.domain.workflow.AgentEvent
+import com.aharou.feature.agent.domain.workflow.CompactionOutcome
 import com.aharou.feature.agent.domain.workflow.ToolArgsProgress
 import com.aharou.feature.agent.domain.tool.PendingToolPermission
 import com.aharou.feature.agent.domain.tool.ToolCall
@@ -190,6 +191,8 @@ class AIAgentViewModel @Inject constructor(
     private val containerEngine: LinuxContainerEngine,
     private val sessionUseCase: SessionUseCase,
     private val executions: com.aharou.feature.agent.domain.execution.SessionExecutionRepository,
+    private val worktrees: com.aharou.feature.agent.domain.execution.WorktreeManager,
+    private val executionWorkspaces: com.aharou.feature.agent.domain.tool.subagent.TaskExecutionWorkspaces,
     private val editorIdentity: com.aharou.feature.editor.presentation.EditorWorkspaceIdentity,
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
     private val messageArchiveStore: MessageArchiveStore,
@@ -926,9 +929,38 @@ class AIAgentViewModel @Inject constructor(
         if (id == null) flowOf(null to null) else executions.observe(id).map { id to it }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null to null)
 
+    val pipelineExecutions = _currentSessionId.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else executions.observePipelines(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     fun editorIdentity(root: String): String = editorIdentity.key(root)
     fun currentExecution(): com.aharou.feature.agent.domain.execution.ExecutionBinding? =
         currentSessionExecution.value.takeIf { it.first == _currentSessionId.value }?.second
+
+    private val _revalidatingExecutions = MutableStateFlow<Set<String>>(emptySet())
+    val revalidatingExecutions = _revalidatingExecutions.asStateFlow()
+
+    fun revalidateExecution(sessionId: String, executionId: String, pipelineOwnerId: String? = null) = viewModelScope.launch {
+        val ownerId = pipelineOwnerId ?: sessionId
+        if (sessionId != _currentSessionId.value || ownerId in _revalidatingExecutions.value) return@launch
+        if (sessionJobs[sessionId]?.isCompleted == false || subAgentEventBus.currentRun(sessionId) != null) return@launch
+        _revalidatingExecutions.value = _revalidatingExecutions.value + ownerId
+        try {
+            if (pipelineOwnerId == null) worktrees.revalidate(sessionId, executionId)
+            else executionWorkspaces.revalidatePipeline(sessionId, pipelineOwnerId, executionId)
+            if (_currentSessionId.value == sessionId)
+                Toast.makeText(context, if (pipelineOwnerId == null) R.string.execution_revalidate_success
+                    else R.string.pipeline_revalidate_success, Toast.LENGTH_LONG).show()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "Execution revalidation failed: session=$sessionId", e)
+            if (_currentSessionId.value == sessionId) Toast.makeText(context,
+                context.getString(R.string.execution_revalidate_failed, e.toUserMessage(context)), Toast.LENGTH_LONG).show()
+        } finally {
+            _revalidatingExecutions.value = _revalidatingExecutions.value - ownerId
+        }
+    }
 
     val sessions: StateFlow<List<ChatSession>> = _currentWorkspace
         .flatMapLatest { path ->
@@ -1495,6 +1527,13 @@ class AIAgentViewModel @Inject constructor(
     }
 
     init {
+        viewModelScope.launch {
+            observeSessionContextUsage(currentSessionState, activeAgentSessions, agentWorkflow, agentMessageDao,
+                generalSettingsRepository, aiProviderRepository, compactionUsage,
+                idle = { !turnHandoff.isBlocked(it) && sessionJobs[it]?.isCompleted != false },
+                pending = { _contextUsages.value = _contextUsages.value - it },
+                publish = { id, usage -> _contextUsages.value = compactionUsage.report(id, usage, _contextUsages.value) })
+        }
         // 冷启动收尾：上次进程被杀时残留的「执行中」工具回填为「已中断」。在后台执行，不阻塞首屏与会话展示。
         viewModelScope.launch(Dispatchers.IO) {
             sessionUseCase.initColdStartCleanup()
@@ -2011,7 +2050,7 @@ class AIAgentViewModel @Inject constructor(
     private fun processNextInQueue(sessionId: String) {
         // 已有活跃 job（可能是本次收尾前由通知合并/flush 等入口启动的）时不消费，
         // 避免队列被多个收尾入口重复消费、同一会话并发跑两个 job。
-        if (sessionId in stoppingSessions || sessionJobs[sessionId]?.isCompleted == false || sessionId in _runningCommandSessions.value) return
+        if (turnHandoff.isBlocked(sessionId) || sessionJobs[sessionId]?.isCompleted == false || sessionId in _runningCommandSessions.value) return
         val queue = _queuedRequests.value[sessionId] ?: return
         val next = queue.firstOrNull() ?: return
         _queuedRequests.value = _queuedRequests.value + (sessionId to queue.drop(1))
@@ -2095,13 +2134,14 @@ class AIAgentViewModel @Inject constructor(
                 }
             }
             sessionJobs[sessionId] = currentJob
+            compactionUsage.invalidate(sessionId)
+            val usageModel = compactionUsage.modelIdentity(sessionId)
             _activeAgentSessions.value = _activeAgentSessions.value + sessionId
             currentJob.invokeOnCompletion {
                 viewModelScope.launch {
-                    if (sessionJobs[sessionId] !== currentJob) return@launch
-                    sessionJobs.remove(sessionId)
+                    if (!turnHandoff.complete(sessionId, currentJob)) return@launch
                     _activeAgentSessions.value = _activeAgentSessions.value - sessionId
-                    if (sessionId !in stoppingSessions) {
+                    if (!turnHandoff.isBlocked(sessionId)) {
                         flushPendingNotifications(sessionId)
                         processNextInQueue(sessionId)
                     }
@@ -2199,11 +2239,11 @@ class AIAgentViewModel @Inject constructor(
                     }
                     AgentEvent.CompactionFinished -> {
                         setCompacting(sessionId, false)
-                        _contextUsages.value = compactionUsage.afterCompaction(sessionId, _contextUsages.value)
                     }
-                    is AgentEvent.ContextUsage -> _contextUsages.value = compactionUsage.report(sessionId, event, _contextUsages.value)
+                    is AgentEvent.ContextUsage -> if (compactionUsage.modelIdentity(sessionId) === usageModel)
+                        _contextUsages.value = compactionUsage.report(sessionId, event, _contextUsages.value)
                     // 压缩失败与采样循环中止都落库为无配对的 TOOL 消息（界面各渲染成卡片/提示行），落库在 runner 里做
-                    is AgentEvent.CompactionFailed -> { compactionUsage.markFailed(sessionId); setCompacting(sessionId, false) }
+                    is AgentEvent.CompactionFailed -> setCompacting(sessionId, false)
                     is AgentEvent.SamplingLoopDetected -> Unit
                     is AgentEvent.AssistantText -> {
                         val reasoningDuration = currentReasoningStart?.let { System.currentTimeMillis() - it }
@@ -2590,6 +2630,8 @@ class AIAgentViewModel @Inject constructor(
         sessionJobs.remove(sessionId)
         _activeAgentSessions.value = _activeAgentSessions.value - sessionId
         _agentStates.value = _agentStates.value - sessionId
+        compactionUsage.forget(sessionId)
+        _contextUsages.value = _contextUsages.value - sessionId
         _streamingTexts.value = _streamingTexts.value - sessionId
         _streamingReasonings.value = _streamingReasonings.value - sessionId
         _runningTools.value = _runningTools.value - sessionId
@@ -2687,6 +2729,7 @@ class AIAgentViewModel @Inject constructor(
         viewModelScope.launch {
             sessionUseCase.updateProviderModel(sid, providerId, model)
             sessionUseCase.updateReasoningEffort(sid, modelReasoningEffortRepository.get(providerId, model) ?: ReasoningEffort.DEFAULT.name)
+            compactionUsage.modelChanged(sid)
             _contextUsages.value = _contextUsages.value - sid
             // 空会话中的选择视为「新会话默认模型」，供下次新建会话沿用
             if (sessionUseCase.isSessionEmpty(sid)) {
@@ -2792,16 +2835,20 @@ class AIAgentViewModel @Inject constructor(
     /** /compress —— 手动触发当前会话的上下文压缩。 */
     override fun compactCurrentSession() {
         val sid = _currentSessionId.value ?: return
-        if (isRunning) return
-        sessionJobs[sid]?.let { if (it.isActive) return }
-        val job = viewModelScope.launch {
+        if (turnHandoff.isBlocked(sid) || sessionJobs[sid]?.isCompleted == false) return
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val ownJob = requireNotNull(coroutineContext[Job])
+            val usageModel = compactionUsage.modelIdentity(sid)
             setCompacting(sid, true)
             var failed = false
             try {
-                val changed = agentWorkflow.compactSession(sid) { event ->
+                val result = agentWorkflow.compactSession(sid) { event ->
+                    if (sessionJobs[sid] !== ownJob || sid in stoppingSessions) return@compactSession
                     when (event) {
                         is AgentEvent.CompactionStarted -> setCompacting(sid, true)
                         AgentEvent.CompactionFinished -> setCompacting(sid, false)
+                        is AgentEvent.ContextUsage -> if (compactionUsage.modelIdentity(sid) === usageModel)
+                            _contextUsages.value = compactionUsage.report(sid, event, _contextUsages.value)
                         is AgentEvent.CompactionFailed -> {
                             failed = true
                             setCompacting(sid, false)
@@ -2809,7 +2856,7 @@ class AIAgentViewModel @Inject constructor(
                             messagePersistenceUseCase.persist(
                                 sessionId = sid,
                                 role = MessageRole.TOOL,
-                                content = event.reason,
+                                content = event.displayReason(context),
                                 toolName = COMPACTION_FAILURE_TOOL_NAME,
                                 isError = true
                             )
@@ -2817,15 +2864,14 @@ class AIAgentViewModel @Inject constructor(
                         else -> {}
                     }
                 }
-                // 压缩成功时 marker 分隔线 + 摘要卡片已提供反馈，不再落库重复的提示气泡；
-                // 仅「无需压缩」（head 为空/无可压缩内容）时给出一条提示。
-                if (!failed && !changed) {
-                    messagePersistenceUseCase.persist(
-                        sessionId = sid,
-                        role = MessageRole.ASSISTANT,
-                        content = context.getString(R.string.agent_context_no_compaction)
-                    )
+                if (sessionJobs[sid] !== ownJob || sid in stoppingSessions) return@launch
+                val notice = when (result.outcome) {
+                    CompactionOutcome.Unchanged -> R.string.agent_context_no_compaction
+                    CompactionOutcome.Trimmed -> R.string.agent_context_temporarily_trimmed
+                    else -> null
                 }
+                if (!failed && notice != null) messagePersistenceUseCase.persist(sid, MessageRole.ASSISTANT,
+                    context.getString(notice), isContextExcluded = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2833,15 +2879,32 @@ class AIAgentViewModel @Inject constructor(
                 messagePersistenceUseCase.persist(
                     sessionId = sid,
                     role = MessageRole.ASSISTANT,
-                    content = context.getString(R.string.agent_compaction_failed, e.message)
+                    content = if (e is com.aharou.feature.agent.domain.workflow.CompactionTimeout)
+                        context.getString(R.string.agent_compaction_timeout)
+                    else context.getString(R.string.agent_compaction_failed, e.message)
                 )
             } finally {
-                setCompacting(sid, false)
-                // 压缩是异步流程，结束后接续队列中排队的下一条
-                processNextInQueue(sid)
+                if (sessionJobs[sid] === ownJob) setCompacting(sid, false)
             }
         }
+        // LAZY 保证登记与回调安装先于执行；包括无需处理、立即失败的同步完成路径。
         sessionJobs[sid] = job
+        compactionUsage.invalidate(sid)
+        _activeAgentSessions.value = _activeAgentSessions.value + sid
+        acquireKeepalive()
+        job.invokeOnCompletion {
+            viewModelScope.launch {
+                if (!turnHandoff.complete(sid, job)) return@launch
+                _activeAgentSessions.value = _activeAgentSessions.value - sid
+                setCompacting(sid, false)
+                if (!turnHandoff.isBlocked(sid)) {
+                    flushPendingNotifications(sid)
+                    processNextInQueue(sid)
+                }
+                if (sessionJobs.values.none { !it.isCompleted }) releaseKeepalive()
+            }
+        }
+        job.start()
     }
 
     // 按请求 id 解析，而非隐式取队头：多会话并行时队头可能已换成别的会话的请求，
@@ -2962,6 +3025,7 @@ class AIAgentViewModel @Inject constructor(
         if (_currentSessionId.value != sessionId) return
         val message = when (outcome) {
             CheckpointRewindController.Outcome.DONE -> return
+            CheckpointRewindController.Outcome.NO_FILES -> R.string.checkpoint_restore_no_files
             CheckpointRewindController.Outcome.BUSY -> R.string.checkpoint_restore_busy
             CheckpointRewindController.Outcome.UNAVAILABLE -> R.string.checkpoint_target_unavailable
             CheckpointRewindController.Outcome.FAILED -> R.string.checkpoint_operation_failed
@@ -2991,7 +3055,6 @@ class AIAgentViewModel @Inject constructor(
             return@launch
         }
         messagePersistenceUseCase.deleteMessagesFromTimestamp(sessionId, userMessage.timestamp)
-        agentMessageDao.repairSingletonVariantGroups(sessionId)
         executeAgentRequestStream(
             request = userMessage.content,
             projectRoot = workspaceOf(sessionId),
@@ -3018,7 +3081,15 @@ class AIAgentViewModel @Inject constructor(
                     setAgentState(sessionId, AgentUIState.Idle)
                 },
                 restart = { user ->
-                    val input = com.aharou.feature.agent.presentation.component.regenerationInput(context, user, fileAccess.forWorkspace(workspaceOf(sessionId)))
+                    val input = try {
+                        com.aharou.feature.agent.presentation.component.regenerationInput(context, user, fileAccess, executions)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        FileLogger.e(TAG, "Regeneration input unavailable: session=$sessionId", e)
+                        setAgentState(sessionId, AgentUIState.Error(e.toUserMessage(context)))
+                        return@regenerate
+                    }
                     executeAgentRequestStream(
                         request = input.text, modelRequest = input.modelRequest, projectRoot = workspaceOf(sessionId),
                         inputAttachments = input.attachments, inputImages = input.images, targetSessionId = sessionId,
@@ -3034,41 +3105,16 @@ class AIAgentViewModel @Inject constructor(
     fun selectMessageVariant(groupId: String, position: Int) {
         viewModelScope.launch {
             val sessionId = _currentSessionId.value ?: return@launch
-            val members = agentMessageDao.getMessagesBySessionOnce(sessionId)
-                .filter { it.variantGroupId == groupId }
-            val indices = members.map { it.variantIndex }.distinct().sorted()
-            if (indices.isEmpty()) return@launch
-            val clamped = position.coerceIn(0, indices.size - 1)
-            val selected = indices[clamped]
-            val selectedIds = members.filter { it.variantIndex == selected }.map { it.id }
-            val otherIds = members.filter { it.variantIndex != selected }.map { it.id }
-            if (otherIds.isNotEmpty()) agentMessageDao.updateContextExcluded(otherIds, excluded = true)
-            if (selectedIds.isNotEmpty()) agentMessageDao.updateContextExcluded(selectedIds, excluded = false)
-            messagePersistenceUseCase.invalidateHistory(sessionId)
-            _variantSelections.value = _variantSelections.value + (groupId to clamped)
+            val selected = messagePersistenceUseCase.selectVariant(sessionId, groupId, position) ?: return@launch
+            _variantSelections.value = _variantSelections.value + (groupId to selected)
         }
     }
 
     fun deleteMessageVariant(groupId: String, position: Int) {
         viewModelScope.launch {
             val sessionId = _currentSessionId.value ?: return@launch
-            val members = agentMessageDao.getMessagesBySessionOnce(sessionId)
-                .filter { it.variantGroupId == groupId }
-            val indices = members.map { it.variantIndex }.distinct().sorted()
-            if (indices.size <= 1) return@launch
-            val removed = indices[position.coerceIn(0, indices.size - 1)]
-            val removedMessages = members.filter { it.variantIndex == removed }
-            removedMessages.forEach {
-                agentMessageDao.deleteMessageById(it.id)
-                runCatching { messageArchiveStore.deleteMessage(sessionId, it.id) }
-            }
-            val remaining = indices.filter { it != removed }
-            val next = (position - 1).coerceIn(0, remaining.size - 1)
-            val selected = remaining[next]
-            val selectedIds = members.filter { it.variantIndex == selected }.map { it.id }
-            if (selectedIds.isNotEmpty()) agentMessageDao.updateContextExcluded(selectedIds, excluded = false)
-            messagePersistenceUseCase.invalidateHistory(sessionId)
-            _variantSelections.value = _variantSelections.value + (groupId to next)
+            val selected = messagePersistenceUseCase.deleteVariant(sessionId, groupId, position) ?: return@launch
+            _variantSelections.value = _variantSelections.value + (groupId to selected)
         }
     }
 
@@ -3208,7 +3254,6 @@ class AIAgentViewModel @Inject constructor(
             // 隐身会话的消息只在内存、不落库；分叉必然把内容写进磁盘，等于给隐身内容留痕。
             // 界面已隐藏该入口，这里再兜一层，防切换会话期间的竞态。
             if (source.ghostMode) return@launch
-            val forkExecution = executions.get(sourceId)
             val all = agentMessageDao.getMessagesBySessionOnce(sourceId)
             val cut = all.indexOfFirst { it.id == messageId }
             if (cut < 0) return@launch
@@ -3222,34 +3267,10 @@ class AIAgentViewModel @Inject constructor(
                 reasoningEffort = source.reasoningEffort,
                 mode = source.mode
             )
-            // 超长正文已归档到磁盘（路径按 sessionId + messageId 算），换 id 前必须先整体读回，
-            // 否则副本里只剩一段 archive 标记，展示与回放都是空的。
-            val copied = messagePersistenceUseCase.restoreAll(head)
-            val idMap = copied.associate { it.id to UUID.randomUUID().toString() }
-            val entities = copied.map { entity ->
-                entity.copy(
-                    id = idMap.getValue(entity.id),
-                    sessionId = fork.id,
-                    // 这两个字段存的是别的消息 id，跟着重映射，否则副本里的压缩归属与变体分组全断。
-                    compactedBySummaryId = entity.compactedBySummaryId?.let { idMap[it] },
-                    variantGroupId = entity.variantGroupId?.let { idMap[it] ?: it }
-                )
-            }
-            // token 统计按复制后的消息重算：累计值取各条之和，上下文大小沿用最后一条回答的输入量。
-            sessionUseCase.upsertSession(
-                fork.copy(
-                    title = context.getString(R.string.chat_fork_title, source.title),
-                    modeBeforePlan = source.modeBeforePlan,
-                    executionBindingRequired = forkExecution != null,
-                    totalInputTokens = entities.sumOf { it.inputTokens },
-                    totalOutputTokens = entities.sumOf { it.outputTokens },
-                    lastInputTokens = entities.lastOrNull { it.role == MessageRole.ASSISTANT.name }
-                        ?.inputTokens ?: 0
-                )
-            )
-            forkExecution?.let { executions.attach(fork.id, it) }
-            agentMessageDao.insertAll(entities.map { messagePersistenceUseCase.prepareForStorage(it) })
-            messagePersistenceUseCase.invalidateHistory(fork.id)
+            messagePersistenceUseCase.forkSession(sourceId, head, fork.copy(
+                title = context.getString(R.string.chat_fork_title, source.title),
+                modeBeforePlan = source.modeBeforePlan,
+            ))
             selectSession(fork.id)
         } catch (e: CancellationException) {
             throw e

@@ -359,13 +359,7 @@ fun AIProvider.resolvedRequestBody(
     transport: ReasoningTransport,
 ): okhttp3.RequestBody {
     val base = com.google.gson.Gson().toJsonTree(request).asJsonObject
-    val effort = com.aharou.feature.agent.domain.model.ReasoningEffort.entries
-        .firstOrNull { it.apiValue == reasoningEffort }
-        ?: com.aharou.feature.agent.domain.model.ReasoningEffort.DEFAULT
-    val generated = ReasoningRequestResolver.apply(
-        base, ReasoningRequestResolver.resolve(model, baseUrl, transport, effort, reasoningConfig), transport
-    )
-    val body = customBody?.let { com.aharou.feature.settings.data.local.mergeCustomRequestBody(generated, it) } ?: generated
+    val body = resolvedParameters(base, reasoningEffort, transport)
     return body.toString().toRequestBody("application/json; charset=UTF-8".toMediaType())
 }
 

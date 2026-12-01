@@ -6,7 +6,6 @@ import com.aharou.feature.agent.domain.model.id
 import com.aharou.feature.agent.domain.tool.AgentTool
 import com.aharou.feature.agent.domain.tool.ToolCall
 import com.aharou.feature.workspace.domain.FileAccessProvider
-import com.aharou.feature.workspace.domain.PathHomeResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
 import java.security.MessageDigest
@@ -19,8 +18,7 @@ import java.security.MessageDigest
  * 它把裁剪这一层委托过来。规则本身一字未改，日志标签也沿用压缩的那个。
  */
 internal class ContextTrimPlanner(
-    private val fileAccess: FileAccessProvider,
-    private val pathHomeResolver: PathHomeResolver
+    private val fileAccess: FileAccessProvider
 ) {
     internal companion object {
         /** 日志标签与 [ContextCompactor] 一致：裁剪日志仍归在压缩的 tag 下，检索方式不变。 */
@@ -45,7 +43,7 @@ internal class ContextTrimPlanner(
             if (path != null) path.takeIf { fileAccess.exists(it) && fileAccess.isFile(it) } else {
                 val hash = MessageDigest.getInstance("SHA-256").digest(message.result.toByteArray(Charsets.UTF_8))
                     .joinToString("") { "%02x".format(it) }
-                val stored = pathHomeResolver.aharouRoot() + "/tool-output/soft-trim-$hash.txt"
+                val stored = fileAccess.toDisplayPath("~/.aharou/tool-output/soft-trim-$hash.txt")
                 if (!fileAccess.exists(stored)) fileAccess.writeFile(stored, message.result, overwrite = false)
                 stored
             }
@@ -89,7 +87,7 @@ internal class ContextTrimPlanner(
     private fun keyAt(count: Int, keys: List<String>): String? = when {
         count <= 0 -> null
         count >= keys.size -> keys.last()
-        else -> keys[count]
+        else -> keys[count - 1]
     }
 
     /** 切点 → 该级影响到的迭代数；键已不在列表里就视为该级失效。 */
@@ -113,7 +111,8 @@ internal class ContextTrimPlanner(
                 is AgentMessage.AssistantMessage -> {
                     val signed = message.signature.isNotEmpty() || message.thinkingBlocksJson.isNotEmpty()
                     val clear = ordinal in 0 until reasoningCut && message.reasoning.isNotEmpty() && !signed
-                    val calls = if (limit > 0) shortenCalls(message.toolCalls, limit) else message.toolCalls
+                    // 签名快照可能同时含原工具参数；只改外层参数会让估算与协议回放不一致。
+                    val calls = if (limit > 0 && !signed) shortenCalls(message.toolCalls, limit) else message.toolCalls
                     if (calls === message.toolCalls) {
                         if (clear) message.copy(reasoning = "") else message
                     } else message.copy(toolCalls = calls, reasoning = if (clear) "" else message.reasoning)
@@ -133,10 +132,12 @@ internal class ContextTrimPlanner(
      */
     fun planTrim(
         messages: List<AgentMessage>, target: Int, sendsImages: Boolean,
-        systemPrompt: String, tools: List<AgentTool>, keepRecent: Int
+        systemPrompt: String, tools: List<AgentTool>, keepRecent: Int,
+        measure: (List<AgentMessage>) -> Int = {
+            CompactionText.estimateRequest(systemPrompt, tools, projectImagesForEstimate(it, sendsImages))
+        }
     ): TrimPlan {
         val (keys, ordinals) = trimIterations(messages)
-        fun measure(list: List<AgentMessage>) = CompactionText.estimateRequest(systemPrompt, tools, projectImagesForEstimate(list, sendsImages))
         val before = measure(messages)
         // 没有可裁内容（无 reasoning、无长输出/长参数）时不必逐级测量：纯文本长会话每轮都会走到这里。
         fun longText(text: String) = text.length > TRIM_SHRINK_CHARS
@@ -153,7 +154,9 @@ internal class ContextTrimPlanner(
             val applied = applyTrim(messages, TrimKeys(keyAt(extent[0], keys), keyAt(extent[1], keys), keyAt(extent[2], keys)), ordinals, keys)
             applied to measure(applied)
         }
-        val older = (keys.size - keepRecent).coerceIn(0, keys.size)
+        val unfinished = CompactionText.unmatchedToolBatchStart(messages)
+        val protectedOrdinal = ordinals.getOrNull(unfinished)?.takeIf { it >= 0 } ?: keys.size
+        val older = (keys.size - keepRecent).coerceIn(0, protectedOrdinal)
         // L1 也用 older：原来给的是「全部迭代」，于是最新 keepRecent 轮的 reasoning 也被清，
         // 与注释、L2/L3 的保留口径不一致。
         val maxExtent = intArrayOf(older, older, older)
@@ -188,17 +191,16 @@ internal class ContextTrimPlanner(
         return TrimPlan(TrimKeys(keyAt(extent[0], keys), keyAt(extent[1], keys), keyAt(extent[2], keys)), applied, before, after, steps)
     }
 
-    /** L2/L3 的单条工具结果：优先指向工具自己落盘的原件，否则补写到 trim 目录；都落不下就折断并注明。 */
+    /** L2/L3 只有原件可读时才替换为引用，避免投影声称能取回实际未保存的内容。 */
     private fun shrinkResult(message: AgentMessage.ToolResultMessage, limit: Int): AgentMessage.ToolResultMessage {
         val current = message.modelResult
             ?: com.aharou.feature.agent.domain.tool.modelToolResultText(message.toolName, message.result)
             ?: message.result
         if (current.length <= limit || current.startsWith(TRIM_PREFIX)) return message
-        val path = storeOriginalToolOutput(message)
-        val where = if (path != null) "full output: $path" else "full output stays in the session history"
+        val path = storeOriginalToolOutput(message) ?: return message
+        val where = "full output: $path"
         val text = if (limit > TRIM_SKELETON_CHARS) {
-            if (path != null) "$TRIM_PREFIX ${message.toolName} output (${current.length} chars) offloaded to $path; use readFile to read it"
-            else current.take(limit / 2) + "\n$TRIM_PREFIX ${message.toolName} output shortened (${current.length} chars); " + where
+            "$TRIM_PREFIX ${message.toolName} output (${current.length} chars) offloaded to $path; use readFile to read it"
         } else {
             val first = current.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }?.take(TRIM_SKELETON_CHARS).orEmpty()
             "$TRIM_PREFIX ${message.toolName}: $first\n[shortened for context; $where]"
@@ -232,7 +234,7 @@ internal class ContextTrimPlanner(
     /** 长文本落盘，返回容器内路径；落不下返回 null（该参数保持原样）。 */
     private fun archiveTrimText(text: String, tag: String): String? = try {
         val hash = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-        val stored = pathHomeResolver.aharouRoot() + "/tool-output/trim-" + tag.filter { it.isLetterOrDigit() } + "-$hash.txt"
+        val stored = fileAccess.toDisplayPath("~/.aharou/tool-output/trim-" + tag.filter { it.isLetterOrDigit() } + "-$hash.txt")
         if (!fileAccess.exists(stored)) fileAccess.writeFile(stored, text, overwrite = false)
         stored
     } catch (e: CancellationException) {

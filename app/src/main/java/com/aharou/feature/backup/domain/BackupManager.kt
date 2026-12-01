@@ -9,7 +9,7 @@ import java.io.OutputStream
  *
  * 导出：按 [BackupOptions] 采集 → 流式序列化（metadata.json + 各 *.jsonl）→ tar.gz 压缩 → 口令非空则分块 AES-GCM 加密。
  * 导入：口令非空则先流式解密 → 解 tar.gz → 校验 schemaVersion → 分批合并写入各数据源。
- * 全程流式，内存峰值与数据总量解耦（只持有当前分页批次）。
+ * 聊天正文分页暂存和读回，摘要校验另保留身份与版本元数据；归档读取和打包不持数据库事务。
  */
 interface BackupManager {
     /**
@@ -19,7 +19,7 @@ interface BackupManager {
     suspend fun export(password: CharArray?, options: BackupOptions, output: OutputStream)
 
     /**
-     * 导出单个会话（无密码 tar.gz）：只含该会话 + 关联消息 + todo，可由 [import] 直接还原。
+     * 导出单个会话（无密码 tar.gz）：包含会话、消息、todo、执行登记与摘要来源，可由 [import] 直接还原。
      * @param output 调用方负责打开与关闭输出流
      */
     suspend fun exportSession(sessionId: String, output: OutputStream)
@@ -62,7 +62,7 @@ interface BackupManager {
     suspend fun prepareImport(input: InputStream, password: CharArray?): File
 
     /**
-     * 清理导入暂存残留：删除 cacheDir 下 [java.io.File.createTempFile] 生成的 `backup*.tmp`。
+     * 清理导入暂存与聊天导出快照残留；仍由当前进程持有的聊天快照不会被删除。
      * 正常路径（成功 / 失败 / 取消 / onCleared）都会删，唯进程被杀时来不及——明文产物（含 API Key、
      * SSH 口令、聊天全文）会一直留在私有缓存，故在应用 / 功能初始化时兜底清一次。
      */

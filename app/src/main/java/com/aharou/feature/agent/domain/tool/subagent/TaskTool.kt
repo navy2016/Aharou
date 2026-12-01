@@ -31,9 +31,7 @@ import com.aharou.feature.agent.presentation.MessageRole
 import com.aharou.feature.settings.domain.repository.AIProviderRepository
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
+import com.aharou.feature.agent.domain.subagent.PipelineLayerReservation
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -82,12 +80,6 @@ class TaskTool @Inject constructor(
     private val executions: com.aharou.feature.agent.domain.execution.SessionExecutionRepository,
 ) : AbstractContextualTool() {
 
-    /**
-     * 派发临界区：「查写路径冲突 → 建会话 → 登记租约」必须串行。
-     * 同一轮并发 create 时若不互斥，几个子代理会同时通过冲突检查（线上踩过：两个都改同一个 strings.xml 都没被拦）。
-     */
-    private val createMutex = Mutex()
-
     private companion object {
         const val TAG = "TaskTool"
         const val TASK_DESCRIPTION_MAX = 30
@@ -96,8 +88,6 @@ class TaskTool @Inject constructor(
         /** `roles` 里每条描述的截断长度。 */
         const val ROLE_DESCRIPTION_MAX = 160
 
-        /** 流水线等待子代理的时长上限：超了就带着「仍在运行」的结论返回，不让工具调用无限挂住。 */
-        const val PIPELINE_WAIT_TIMEOUT_MS = 30L * 60L * 1000L
         /** 能改文件/落盘的工具：出现在角色白名单里就说明它不是只读角色。 */
         val WRITE_TOOLS = setOf("writeFile", "editFile", "generateImage")
         /** 能跑命令或操作设备的工具：用在「能不能执行命令」的提示上。 */
@@ -108,9 +98,6 @@ class TaskTool @Inject constructor(
         const val TEAM_ROSTER_LIMIT = 20
         /** 发给队友的单条消息长度上限（与 messageParent 一致）。 */
         const val SIBLING_MESSAGE_MAX = 4000
-
-        /** 回传给调用方的各任务产出上限（保留尾部：判定与结论都在结尾）。 */
-        const val PIPELINE_OUTPUT_TAIL_MAX = 6000
     }
 
     override val name = "task"
@@ -145,6 +132,7 @@ class TaskTool @Inject constructor(
             "pipeline" -> runPipeline(args, context)
             "send" -> sendToSubagent(args, context)
             "read" -> readSubagent(args, context)
+            "revalidate" -> revalidateExecution(args, context)
             "stop" -> stopSubagent(args, context)
             "del" -> deleteSubagent(args, context)
             "list" -> listSubagents(context)
@@ -154,7 +142,7 @@ class TaskTool @Inject constructor(
             "grant" -> grantWrite(args, context)
             "teams" -> workflowTarget(args)?.let { workflowRunner.list(it, context.executionBinding) } ?: teamTasks.list(args, context.executionBinding)
             "team_run" -> runTeam(args, context)
-            else -> ToolResult.Error("未知 action: $action，支持：create / pipeline / send / read / stop / del / list / roles / team / tell / grant / teams / team_run", "INVALID_ARGS")
+            else -> ToolResult.Error("未知 action: $action，支持：create / pipeline / send / read / revalidate / stop / del / list / roles / team / tell / grant / teams / team_run", "INVALID_ARGS")
         }
     }
 
@@ -172,8 +160,8 @@ class TaskTool @Inject constructor(
         if (paths.isEmpty()) return ToolResult.Error("grant 需要非空 writePaths", "MISSING_WRITEPATHS")
         val binding = executions.resolve(id, target?.workspacePath.orEmpty())
         val resourceKeys = executionWorkspaces.resources(paths, binding)
-        subAgentWriteLease.grantIfAvailable(id, paths, resourceKeys, eventBus.activeSubSessionIds.value) { merged ->
-            executions.saveWritePaths(id, merged)
+        eventBus.grantWritePaths(id, paths, resourceKeys) { merged ->
+            executions.saveWritePaths(id, merged, binding.id)
         }?.let { conflictId -> return conflictError(conflictId, paths, WriteLease.NEXT_GRANT, binding.executionRoot) }
         val merged = subAgentWriteLease.pathsFor(id).orEmpty()
         FileLogger.i("TaskTool", "追加写租约 $id += ${paths.joinToString(", ")}（合并后：${merged.joinToString(", ")}）")
@@ -190,199 +178,15 @@ class TaskTool @Inject constructor(
         return ToolResult.Error(WriteLease.conflictMessage(conflictId, title, mine, theirs, next, root), "WRITE_CONFLICT")
     }
 
-    /**
-     * 依赖流水线：一次调用把整张 DAG 交出去。
-     *
-     * 分层（拓扑排序）后逐层执行：层内并发派发，层间串行等待。上游任务的产出会自动接在
-     * 下游 prompt 前面，下游不必再自己去读一遍上游做过什么。价值在于主模型不必
-     * 「派一批 → 等 → 再派下一批」地串行驱动链式任务。
-     *
-     * 同层任务的写范围必须互不相交（借用 [WriteLease.overlaps]，与单任务 create 同一套判定）。
-     */
-    private suspend fun runPipeline(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
-        context.sessionId ?: return ToolResult.Error("缺少会话上下文", "NO_SESSION")
+    private fun pipelineRunner(args: Map<String, JsonElement>, context: AgentContext) =
+        TaskPipelineRunner(eventBus, executionWorkspaces, args, context, ::createSubagent, ::readSubagentOutput)
 
+    private suspend fun runPipeline(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
         val raw = args["pipeline"] as? JsonArray
             ?: return ToolResult.Error("pipeline 必须是数组（每项至少要有 id 与 prompt）", "INVALID_ARGS")
-
-        val tasks = raw.mapNotNull { it as? JsonObject }.mapNotNull { obj ->
-            val id = (obj["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            val prompt = (obj["prompt"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-            if (id.isEmpty() || prompt.isEmpty()) {
-                null
-            } else {
-                PipelineTask(
-                    id = id,
-                    prompt = prompt,
-                    description = (obj["description"] as? JsonPrimitive)?.contentOrNull?.trim()
-                        ?.replace(Regex("\\s+"), " ")?.take(TASK_DESCRIPTION_MAX)?.takeIf { it.isNotBlank() } ?: id,
-                    dependsOn = stringSetOf(obj["dependsOn"]).orEmpty(),
-                    writePaths = stringSetOf(obj["writePaths"]),
-                    agent = (obj["agent"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() },
-                    department = (obj["department"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() },
-                    agentQuery = (obj["agentQuery"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() },
-                    model = (obj["model"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() },
-                    provider = (obj["provider"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
-                )
-            }
-        }
-        if (tasks.isEmpty()) {
-            return ToolResult.Error("pipeline 里没有有效任务：每项至少要给 id 与 prompt", "INVALID_ARGS")
-        }
-        val knownIds = tasks.map { it.id }.toSet()
-        if (knownIds.size != tasks.size) {
-            return ToolResult.Error("pipeline 里存在重复的 id", "INVALID_ARGS")
-        }
-        tasks.forEach { task ->
-            val missing = task.dependsOn - knownIds
-            if (missing.isNotEmpty()) {
-                return ToolResult.Error("任务「${task.id}」依赖了不存在的 id：${missing.joinToString("、")}", "INVALID_ARGS")
-            }
-        }
-
-        val layers = try {
-            TaskPipelinePlan.layers(tasks)
-        } catch (e: IllegalStateException) {
-            return ToolResult.Error("pipeline 的依赖关系无法排序：${e.message}", "INVALID_ARGS")
-        }
-
-        val pipelineContext = try { executionWorkspaces.pipeline(args, context) } catch (error: Exception) {
-            if (error is kotlinx.coroutines.CancellationException) throw error
-            return ToolResult.Error(error.message.orEmpty(), "ISOLATION_PREPARATION_FAILED")
-        }
-        val outputs = mutableMapOf<String, String>()
-        val report = mutableListOf<String>()
-
-        for ((layerIndex, layer) in layers.withIndex()) {
-            if (!eventBus.enabled) return ToolResult.Error(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
-            TaskPipelinePlan.overlapping(layer)?.let { (a, b) ->
-                return ToolResult.Error(
-                    WriteLease.layerConflictMessage(a.id, a.writePaths, b.id, b.writePaths, context.projectRoot),
-                    "WRITE_CONFLICT"
-                )
-            }
-            if (layer.size > eventBus.maxRunning) {
-                return ToolResult.Error(
-                    "第 ${layerIndex + 1} 层有 ${layer.size} 个任务，超过并发上限 ${eventBus.maxRunning}：" +
-                        "拆成多层（用 dependsOn 串起来）或减少同层任务数",
-                    "TOO_MANY_IN_LAYER"
-                )
-            }
-
-            val spawned = mutableMapOf<String, String>()
-            for (task in layer) {
-                val upstream = task.dependsOn.mapNotNull { dep ->
-                    outputs[dep]?.takeIf { it.isNotBlank() }?.let { "## 上游任务「$dep」的产出\n$it" }
-                }.joinToString("\n\n")
-                val fullPrompt = if (upstream.isEmpty()) task.prompt else "$upstream\n\n---\n\n${task.prompt}"
-
-                val createArgs = buildJsonObject {
-                    put("action", "create")
-                    put("prompt", fullPrompt)
-                    put("description", task.description)
-                    task.agent?.let { put("agent", it) }
-                    task.department?.let { put("department", it) }
-                    task.agentQuery?.let { put("agentQuery", it) }
-                    task.model?.let { put("model", it) }
-                    task.provider?.let { put("provider", it) }
-                    task.writePaths?.let { paths ->
-                        put("writePaths", buildJsonArray { paths.forEach { add(JsonPrimitive(it)) } })
-                    }
-                }
-                val created = createSubagent(createArgs, pipelineContext)
-                if (created is ToolResult.Error) {
-                    if (created.code == SUBAGENTS_DISABLED_CODE) return created
-                    outputs[task.id] = ""
-                    report += "- ${task.id}：派发失败（${created.code}）${created.message}"
-                    continue
-                }
-                val subId = ((created as? ToolResult.Success)?.data as? JsonObject)
-                    ?.get("id")?.let { (it as? JsonPrimitive)?.contentOrNull }
-                if (subId.isNullOrBlank()) {
-                    outputs[task.id] = ""
-                    report += "- ${task.id}：派发后没拿到子会话 id"
-                } else {
-                    spawned[task.id] = subId
-                }
-            }
-            if (spawned.isEmpty()) continue
-
-            val finished = awaitSubAgents(spawned.values.toSet())
-            for ((taskId, subId) in spawned) {
-                val event = finished[subId]
-                outputs[taskId] = readSubagentOutput(subId, context)
-                val verdict = when {
-                    event == null -> if (subId in eventBus.activeSubSessionIds.value) "仍在运行（等待超时）"
-                        else "完成（未捕获结束事件，结论见 read 输出）"
-                    event.type == SubAgentEventType.FAILED -> "失败"
-                    event.accepted == false -> "完成但未通过交付判定"
-                    else -> "完成"
-                }
-                report += "- $taskId：$verdict（子会话 $subId）"
-            }
-        }
-
-        val summary = report.joinToString("\n")
-        return ToolResult.Success(
-            buildJsonObject {
-                put("state", "done")
-                put("layers", layers.size)
-                put("report", summary)
-                putExecution(pipelineContext.executionBinding)
-                put("parentDirty", pipelineContext.executionParentDirty)
-                // 工作流要拿某层协调者的判定，必须能按任务 id 取回产出；只回 report 文本的话，
-                // 上层只能去解析正则或重新 read 一遍，两条路都脆。
-                put(
-                    "outputs",
-                    buildJsonObject {
-                        outputs.forEach { (taskId, text) ->
-                            put(taskId, text.takeLast(PIPELINE_OUTPUT_TAIL_MAX))
-                        }
-                    }
-                )
-                put(
-                    "message",
-                    "流水线已跑完（共 ${tasks.size} 个任务、${layers.size} 层）：\n$summary\n" +
-                        "各任务产出已按依赖自动传给下游；要看某个任务的完整输出用 task(action=\"read\", id=<子会话 id>)。"
-                )
-            }
-        )
+        val runner = pipelineRunner(args, context)
+        return try { runner.execute(raw) } finally { runner.close() }
     }
-
-    /** 等这些子代理全部跑到终态；超时则返回已收到的部分（缺失即「仍在运行」）。 */
-    private suspend fun awaitSubAgents(ids: Set<String>): Map<String, SubAgentEvent> =
-        withTimeoutOrNull(PIPELINE_WAIT_TIMEOUT_MS) {
-            val done = mutableMapOf<String, SubAgentEvent>()
-            // 先回捞已发过的终态：本层刚派发完就结束的子代理，事件早已过去（SharedFlow 无 replay）
-            for (id in ids) eventBus.terminalEvent(id)?.let { done[id] = it }
-            val remaining = ids.filterNot { it in done }.toMutableSet()
-            while (remaining.isNotEmpty()) {
-                remaining.toList().forEach { id ->
-                    eventBus.terminalEvent(id)?.let { event ->
-                        if (eventBus.isCurrentEvent(event)) {
-                            remaining.remove(id)
-                            done[id] = event
-                        }
-                    }
-                }
-                if (remaining.isEmpty()) break
-                // 既不在活跃集合、又没回捞到事件：它在本函数订阅前就结束了，再等也等不到，交给 read 取结论
-                if (remaining.none { it in eventBus.activeSubSessionIds.value }) break
-                eventBus.lifecycleChanges.first {
-                    remaining.any { id -> eventBus.terminalEvent(id) != null } ||
-                        remaining.none { id -> id in eventBus.activeSubSessionIds.value }
-                }
-                remaining.toList().forEach { id ->
-                    eventBus.terminalEvent(id)?.let { event ->
-                        if (eventBus.isCurrentEvent(event)) {
-                            remaining.remove(id)
-                            done[id] = event
-                        }
-                    }
-                }
-            }
-            done
-        } ?: emptyMap()
 
     /** 读子代理最后输出；复用 read 路径，保证与手动 read 拿到的是同一份结论。 */
     private suspend fun readSubagentOutput(subSessionId: String, context: AgentContext): String {
@@ -414,7 +218,8 @@ class TaskTool @Inject constructor(
     }
 
     /** 创建子代理并启动执行。 */
-    private suspend fun createSubagent(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
+    private suspend fun createSubagent(args: Map<String, JsonElement>, context: AgentContext,
+        layer: PipelineLayerReservation? = null): ToolResult {
         if (!eventBus.enabled) return ToolResult.Error(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
         val parentSessionId = context.sessionId ?: return ToolResult.Error("缺少会话上下文", "NO_SESSION")
         val parentSession = sessionUseCase.getSessionById(parentSessionId)
@@ -433,7 +238,7 @@ class TaskTool @Inject constructor(
         }
 
         // 检查并发上限
-        if (eventBus.isFull) {
+        if (layer == null && eventBus.isFull) {
             return ToolResult.Error(
                 "子代理已达上限（最多 ${eventBus.maxRunning} 个同时运行），请先等待其中某个完成或用 stop 停止后再创建",
                 "MAX_SUBAGENTS_REACHED"
@@ -493,67 +298,56 @@ class TaskTool @Inject constructor(
 
         // 并行写隔离：同一时刻两个子代理写同一处会互相踩，冲突的直接拒绝，由主代理串行派发。
         val writePaths = parseWritePaths(args)
-        var prepared: com.aharou.feature.agent.domain.execution.WorktreeManager.Prepared? = null
-        var reservation: com.aharou.feature.agent.domain.subagent.SubAgentRun? = null
-        val subSession = createMutex.withLock {
-            if (!eventBus.enabled) return ToolResult.Error(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
-            sessionUseCase.newSubSessionEntity(
-                title = description,
-                parentId = parentSessionId,
-                parent = parentSession,
-                subagentType = definition?.name ?: DEFAULT_SUBAGENT_TYPE,
-                providerId = explicitProviderId ?: definition?.providerId?.let { resolveProviderId(it) },
-                model = explicitModel ?: definition?.model,
-                reasoningEffort = definition?.reasoningEffort?.let { effort ->
-                    ReasoningEffort.entries.firstOrNull { it.apiValue == effort }?.name
-                },
-                mode = definition?.mode
-            ).also { created ->
-                val reserved = try { eventBus.reserveSpawn(created.id, parentSessionId, prompt) } catch (error: com.aharou.feature.agent.domain.subagent.SubAgentRunRejectedException) {
-                    return ToolResult.Error(error.message.orEmpty(), error.reasonCode)
-                }
-                reservation = reserved
-                var accepted = false
-                try {
-                    sessionUseCase.upsertSession(created.copy(executionBindingRequired = true))
-                    val workspace = executionWorkspaces.child(created.id, args, context)
-                    val resources = writePaths?.let { executionWorkspaces.resources(it, workspace.binding) }
-                    writePaths?.let { executions.saveWritePaths(created.id, it) }
-                    if (writePaths != null) subAgentWriteLease.claim(created.id, writePaths, resources, eventBus.activeSubSessionIds.value)?.let { conflictId ->
-                        return conflictError(conflictId, writePaths, WriteLease.NEXT_CREATE, workspace.binding.executionRoot)
-                    }
-                    prepared = workspace
-                    accepted = true
-                } catch (error: Exception) {
-                    if (error is kotlinx.coroutines.CancellationException) throw error
-                    return ToolResult.Error(error.message.orEmpty(), "ISOLATION_PREPARATION_FAILED")
-                } finally {
-                    if (!accepted) eventBus.releaseReserved(reserved)
-                }
-            }
-        }
+        val subSession = sessionUseCase.newSubSessionEntity(
+            title = description, parentId = parentSessionId, parent = parentSession,
+            subagentType = definition?.name ?: DEFAULT_SUBAGENT_TYPE,
+            providerId = explicitProviderId ?: definition?.providerId?.let { resolveProviderId(it) },
+            model = explicitModel ?: definition?.model,
+            reasoningEffort = definition?.reasoningEffort?.let { effort -> ReasoningEffort.entries.firstOrNull { it.apiValue == effort }?.name },
+            mode = definition?.mode
+        )
         val subSessionId = subSession.id
-
-        // 团队简报：把同批队友与协作方式接在任务指令前，让分支上的模型知道彼此是一个团队。
-        // 取不到简报时退回原始指令，不影响派发（新增通道失败不拖垮主流程）。
-        val briefing = runCatching { teamBriefing(parentSessionId, subSessionId) }.getOrNull()
-        val detail = if (briefing.isNullOrBlank()) prompt else "$briefing\n\n---\n\n$prompt"
-
-        val reserved = requireNotNull(reservation)
+        val reserved = try {
+            if (layer == null) eventBus.reserveSpawn(subSessionId, parentSessionId, prompt)
+            else eventBus.transferPipelineSlot(layer, subSessionId, prompt)
+        }
+        catch (error: com.aharou.feature.agent.domain.subagent.SubAgentRunRejectedException) {
+            return ToolResult.Error(error.message.orEmpty(), error.reasonCode)
+        }
+        // 预留占用名额但不阻塞其他仓库准备；每条退出路径只释放自己的预留身份。
+        var published = false
+        val prepared: com.aharou.feature.agent.domain.execution.WorktreeManager.Prepared
         try {
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            if (!eventBus.publishSpawn(reserved, detail)) {
-                eventBus.releaseReserved(reserved)
-                return ToolResult.Error("Subagent launch was cancelled before the workspace became ready", "SPAWN_CANCELLED")
+            sessionUseCase.upsertSession(subSession.copy(executionBindingRequired = true))
+            prepared = executionWorkspaces.child(subSessionId, args, context)
+            val resources = writePaths?.let { executionWorkspaces.resources(it, prepared.binding) }
+            eventBus.claimReserved(reserved, writePaths, resources)?.let { conflictId ->
+                return conflictError(conflictId, requireNotNull(writePaths), WriteLease.NEXT_CREATE, prepared.binding.executionRoot)
             }
-        } catch (error: kotlinx.coroutines.CancellationException) { eventBus.releaseReserved(reserved); throw error }
+            // 简报是附加信息，读取失败沿用原指令；取消仍须进入本次预留的释放路径。
+            val briefing = try { teamBriefing(parentSessionId, subSessionId) }
+            catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (_: Exception) { null }
+            val detail = if (briefing.isNullOrBlank()) prompt else "$briefing\n\n---\n\n$prompt"
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (!eventBus.publishSpawn(reserved, detail)) return ToolResult.Error("Subagent launch was cancelled", "SPAWN_CANCELLED")
+            published = true
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: com.aharou.feature.agent.domain.subagent.SubAgentRunRejectedException) {
+            return ToolResult.Error(error.message.orEmpty(), error.reasonCode)
+        } catch (error: Exception) {
+            return ToolResult.Error(error.message.orEmpty(), "ISOLATION_PREPARATION_FAILED")
+        } finally {
+            if (!published) eventBus.releaseReserved(reserved)
+        }
         FileLogger.i(TAG, "子代理已创建: session=$subSessionId parent=$parentSessionId agent=${definition?.name ?: "-"}")
 
         return ToolResult.Success(
             buildJsonObject {
                 put("id", subSessionId)
                 put("state", "running")
-                prepared?.let { workspace -> putExecution(workspace.binding); put("parentDirty", workspace.parentDirty) }
+                putExecution(prepared.binding); put("parentDirty", prepared.parentDirty)
                 definition?.let { put("agent", it.name) }
                 put("message", "子代理已创建并开始执行，任务完成后会通知。可用 task(action=\"read\", id=...) 读取输出，task(action=\"stop\", id=...) 主动关闭。")
             }
@@ -618,6 +412,19 @@ class TaskTool @Inject constructor(
         if (subSessionId.isNullOrBlank()) {
             return ToolResult.Error("参数无效：id 不能为空", "INVALID_ARGS")
         }
+        if (subSessionId.startsWith("pipeline:")) {
+            val parentId = context.sessionId ?: return ToolResult.Error("Missing session context", "NO_SESSION")
+            return try {
+                val row = executions.ownedPipeline(parentId, subSessionId)
+                val running = executionWorkspaces.pipelineBusy(row.sessionId, row.executionId)
+                ToolResult.Success(buildJsonObject {
+                    put("id", row.sessionId); put("ownerSessionId", parentId)
+                    put("running", running)
+                    putExecution(row.binding())
+                })
+            } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (error: Exception) { ToolResult.Error(error.message.orEmpty(), "PIPELINE_UNAVAILABLE") }
+        }
         val sub = sessionUseCase.getSessionById(subSessionId)
             ?: return ToolResult.Error("子会话不存在: $subSessionId", "SESSION_NOT_FOUND")
         if (sub.parentId != context.sessionId) {
@@ -642,7 +449,7 @@ class TaskTool @Inject constructor(
         val report = inspection.report
         val verdict = inspection.verdict
         val outputText = if (lastAssistant != null) inspection.conclusion.ifBlank { lastAssistant.content } else content
-        val execution = executions.get(subSessionId)
+        val execution = executions.record(subSessionId)?.binding()
 
         return ToolResult.Success(
             buildJsonObject {
@@ -687,6 +494,32 @@ class TaskTool @Inject constructor(
                 }
             }
         )
+    }
+
+    private suspend fun revalidateExecution(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
+        val parentId = context.sessionId ?: return ToolResult.Error("Missing session context", "NO_SESSION")
+        val id = (args["id"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val executionId = (args["executionId"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (id.isEmpty() || executionId.isEmpty()) return ToolResult.Error("revalidate requires id and executionId from read/list", "INVALID_ARGS")
+        if (id.startsWith("pipeline:")) return try {
+            val binding = executionWorkspaces.revalidatePipeline(parentId, id, executionId)
+            ToolResult.Success(buildJsonObject { put("id", id); putExecution(binding) })
+        } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+        catch (error: Exception) { ToolResult.Error(error.message.orEmpty(), "EXECUTION_REVALIDATION_FAILED") }
+        val session = sessionUseCase.getSessionById(id) ?: return ToolResult.Error("Session no longer exists", "SESSION_NOT_FOUND")
+        if (session.parentId != parentId) return ToolResult.Error("Only child sessions can be revalidated", "NOT_YOUR_SUBAGENT")
+        if (eventBus.currentRun(id) != null) return ToolResult.Error("Task is still preparing or running", "EXECUTION_BUSY")
+        return try {
+            val binding = executionWorkspaces.revalidate(id, executionId)
+            ToolResult.Success(buildJsonObject {
+                put("id", id); putExecution(binding)
+                put("message", "Existing worktree validated. No task was started; send a message to continue when needed.")
+            })
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            ToolResult.Error(error.message.orEmpty(), "EXECUTION_REVALIDATION_FAILED")
+        }
     }
 
     /** 停止指定子代理的执行。 */
@@ -741,7 +574,9 @@ class TaskTool @Inject constructor(
     private suspend fun listSubagents(context: AgentContext): ToolResult {        val parentSessionId = context.sessionId ?: return ToolResult.Error("缺少会话上下文", "NO_SESSION")
         val subs = chatSessionDao.getSubSessionsByParentOnce(parentSessionId)
         val activeIds = eventBus.activeSubSessionIds.value
-        val bindings = subs.associate { it.id to executions.get(it.id) }
+        val bindings = subs.associate { it.id to executions.record(it.id)?.binding() }
+        val pipelines = executions.pipelines(parentSessionId)
+        val pipelineBusy = pipelines.associate { it.sessionId to executionWorkspaces.pipelineBusy(it.sessionId, it.executionId) }
 
         val jsonArray = buildJsonArray {
             subs.forEach { entity ->
@@ -759,6 +594,13 @@ class TaskTool @Inject constructor(
         return ToolResult.Success(
             buildJsonObject {
                 put("subagents", jsonArray)
+                put("pipelines", buildJsonArray {
+                    pipelines.forEach { row -> addJsonObject {
+                        put("id", row.sessionId); put("ownerSessionId", parentSessionId)
+                        put("running", pipelineBusy.getValue(row.sessionId))
+                        putExecution(row.binding())
+                    } }
+                })
                 put("count", subs.size)
                 put("runningCount", activeIds.size)
                 put("maxRunning", eventBus.maxRunning)
@@ -943,17 +785,18 @@ class TaskTool @Inject constructor(
      * 两条路共用 [runPipeline]，分层调度与写冲突拦截不重复实现。
      */
     private suspend fun runTeam(args: Map<String, JsonElement>, context: AgentContext): ToolResult {
-        val bound = try { executionWorkspaces.pipeline(args, context) } catch (error: Exception) {
-            if (error is kotlinx.coroutines.CancellationException) throw error
-            return ToolResult.Error(error.message.orEmpty(), "ISOLATION_PREPARATION_FAILED")
-        }
-        val result = if (workflowTarget(args) != null) {
-            workflowRunner.run(args, bound.executionBinding) { pipeline -> runPipeline(buildJsonObject { put("pipeline", pipeline) }, bound) }
-        } else {
-            teamTasks.run(args, bound.executionBinding) { pipeline -> runPipeline(buildJsonObject { put("pipeline", pipeline) }, bound) }
-        }
-        val data = (result as? ToolResult.Success)?.data as? JsonObject ?: return result
-        return ToolResult.Success(buildJsonObject { data.forEach { (key, value) -> put(key, value) }; putExecution(bound.executionBinding); put("parentDirty", bound.executionParentDirty) })
+        val runner = pipelineRunner(args, context)
+        // 调用级 owner 持续到整个工作流收尾，后续层与返工不会另建树。
+        return try {
+            val result = if (workflowTarget(args) != null) workflowRunner.run(args, context.executionBinding, runner::execute)
+                else teamTasks.run(args, context.executionBinding, runner::execute)
+            val data = (result as? ToolResult.Success)?.data as? JsonObject ?: return result
+            ToolResult.Success(buildJsonObject {
+                data.forEach { (key, value) -> put(key, value) }
+                runner.ownerId?.let { put("ownerId", it) }
+                runner.bound?.let { putExecution(it.executionBinding); put("parentDirty", it.executionParentDirty) }
+            })
+        } finally { runner.close() }
     }
 
     /** `workflow` 参数：空或缺失返回 null（按单团队跑），`*` 用于列工作流清单。 */

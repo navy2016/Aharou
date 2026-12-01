@@ -307,8 +307,8 @@ fun RemoteServerScreen(
             initialConnection = connectionToEdit,
             loginKeys = uiState.loginKeys,
             pendingHostKey = uiState.pendingHostKey,
-            onConfirmHostKey = { viewModel.confirmHostKey() },
-            onRejectHostKey = { viewModel.rejectHostKey() },
+            onConfirmHostKey = viewModel::confirmHostKey,
+            onRejectHostKey = viewModel::rejectHostKey,
             onDismiss = { showAddConnectionDialog = false },
             onAdd = { name, host, port, username, auth, protocol ->
                 val editing = connectionToEdit

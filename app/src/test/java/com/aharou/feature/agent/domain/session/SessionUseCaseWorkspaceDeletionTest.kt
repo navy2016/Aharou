@@ -32,7 +32,7 @@ class SessionUseCaseWorkspaceDeletionTest {
         )
 
         val archives = mockk<MessageArchiveStore>(relaxed = true)
-        val useCase = SessionUseCase(chatDao, messageDao, archives, mockk(relaxed = true), mockk(relaxed = true))
+        val useCase = SessionUseCase(chatDao, messageDao, archives, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true))
         val deleted = useCase.deleteSessionsByWorkspace("/ws/a")
 
         assertEquals(2, deleted)
@@ -44,13 +44,33 @@ class SessionUseCaseWorkspaceDeletionTest {
     }
 
     @Test
+    fun parentDeletionRevokesPipelineCapacityBeforeDeletingDatabaseRows() = runTest {
+        val chatDao = mockk<ChatSessionDao>(relaxed = true)
+        val messageDao = mockk<AgentMessageDao>(relaxed = true)
+        val events = com.aharou.feature.agent.domain.subagent.SubAgentEventBus(
+            com.aharou.feature.agent.domain.subagent.MaxRunningSource { 1 },
+            com.aharou.feature.agent.domain.subagent.CommunicationEnabledSource { true })
+        val pipeline = events.openPipeline("parent")
+        val reservation = events.reservePipelineLayer(pipeline, 1)
+        val executions = mockk<com.aharou.feature.agent.domain.execution.SessionExecutionRepository>(relaxed = true)
+        coEvery { chatDao.delete("parent") } answers {
+            org.junit.Assert.assertFalse(events.pipelineActive(pipeline.ownerId))
+            org.junit.Assert.assertFalse(events.isFull)
+        }
+        val useCase = SessionUseCase(chatDao, messageDao, mockk(relaxed = true), mockk(relaxed = true), executions, events)
+        useCase.deleteSession("parent")
+        org.junit.Assert.assertTrue(runCatching { events.transferPipelineSlot(reservation, "late", "work") }.isFailure)
+        coVerify(exactly = 1) { executions.forget("parent") }
+    }
+
+    @Test
     fun deleteSessionsByWorkspace_noSessions_skipsDeletion() = runTest {
         val chatDao = mockk<ChatSessionDao>(relaxed = true)
         val messageDao = mockk<AgentMessageDao>(relaxed = true)
         coEvery { chatDao.getAllSessionsByWorkspaceOnce("/ws/empty") } returns emptyList()
 
         val archives = mockk<MessageArchiveStore>(relaxed = true)
-        val useCase = SessionUseCase(chatDao, messageDao, archives, mockk(relaxed = true), mockk(relaxed = true))
+        val useCase = SessionUseCase(chatDao, messageDao, archives, mockk(relaxed = true), mockk(relaxed = true), mockk(relaxed = true))
         val deleted = useCase.deleteSessionsByWorkspace("/ws/empty")
 
         assertEquals(0, deleted)

@@ -10,7 +10,7 @@ import com.aharou.feature.agent.domain.container.CommandResult
 import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.agent.domain.container.ContainerProfile
 import com.aharou.feature.agent.domain.container.ContainerProfileResolver
-import com.aharou.feature.agent.domain.container.RemoteSshConnection
+import com.aharou.feature.agent.domain.container.ExecutionSshConnections
 import com.aharou.feature.agent.domain.subagent.SubAgentWriteLease
 import com.aharou.feature.agent.domain.tool.WorkspaceFileLock
 import com.aharou.feature.settings.data.repository.ContainerSettingsRepository
@@ -44,6 +44,9 @@ class WorktreeFileIntegrationTest {
     private val profile = ContainerProfile.BUILTIN_ALPINE
     private val rows = mutableMapOf<String, SessionExecutionEntity>()
     private var keepParentAliasInPointer = false
+    private var failReadyWrite = false
+    private val calls = mutableListOf<String>()
+    private val leases = SubAgentWriteLease()
 
     private fun command(command: String, directory: File): CommandResult {
         val process = ProcessBuilder("sh", "-c", command).directory(directory).redirectErrorStream(true).start()
@@ -74,6 +77,11 @@ class WorktreeFileIntegrationTest {
         every { profiles.forExecution(any()) } returns profile
         val dao = mockk<SessionExecutionDao>()
         coEvery { dao.get(any()) } coAnswers { rows[firstArg<String>()] }
+        coEvery { dao.interruptPreparing() } coAnswers {
+            val pending = rows.values.filter { it.state == SessionExecutionEntity.PREPARING }
+            pending.forEach { rows[it.sessionId] = it.copy(state = SessionExecutionEntity.INTERRUPTED) }
+            pending.size
+        }
         coEvery { dao.insert(any()) } coAnswers {
             val row = firstArg<SessionExecutionEntity>()
             rows[row.sessionId] = row
@@ -84,19 +92,25 @@ class WorktreeFileIntegrationTest {
             rows[row.sessionId] = row
             1
         }
-        coEvery { dao.updateState(any(), any(), any()) } coAnswers {
+        coEvery { dao.updateState(any(), any(), any(), any()) } coAnswers {
+            if (failReadyWrite && arg<String>(3) == SessionExecutionEntity.READY) throw java.io.IOException("database temporarily unavailable")
             val id = firstArg<String>()
             val row = rows[id]
-            if (row == null || row.executionId != secondArg<String>()) 0
-            else { rows[id] = row.copy(state = thirdArg<String>()); 1 }
+            if (row == null || row.executionId != secondArg<String>() || row.state != thirdArg<String>()) 0
+            else { rows[id] = row.copy(state = arg<String>(3)); 1 }
         }
         val files = mockk<FileAccessProvider>()
         every { files.forExecution(any(), any()) } answers { local.forExecution(firstArg(), profile) }
-        repository = SessionExecutionRepository(dao, mockk<ChatSessionDao>(), profiles,
-            mockk<ActiveRemoteConnectionResolver>(), mockk<RemoteSshConnection>(), dagger.Lazy { files }, SubAgentWriteLease())
+        val sessions = mockk<ChatSessionDao>()
+        coEvery { sessions.getById(any()) } answers {
+            com.aharou.feature.agent.data.local.entity.ChatSessionEntity(firstArg(), "task", 1, 1, workspacePath = project.path, executionBindingRequired = true)
+        }
+        repository = SessionExecutionRepository(dao, sessions, profiles,
+            mockk<ActiveRemoteConnectionResolver>(), mockk<ExecutionSshConnections>(), dagger.Lazy { files }, leases)
         val engine = mockk<CommandEngine>()
         coEvery { engine.runCommandSyncUnbounded(any(), any(), any(), any()) } coAnswers {
             val script = firstArg<String>()
+            calls += script
             val binding = arg<ExecutionBinding>(3)
             val root = File(binding.executionRoot)
             val result = command(script, root)
@@ -181,6 +195,91 @@ class WorktreeFileIntegrationTest {
         val failure = runCatching { repository.validate(binding) }.exceptionOrNull()
         assertTrue(failure is java.io.IOException)
         assertTrue(failure?.message.orEmpty().contains("branch mismatch"))
+    }
+
+    @Test fun committedChildCanBeRevalidatedWithoutReturningToItsInitialBase() = runTest {
+        File(project, "state.txt").writeText("PARENT_DIRTY\n")
+        val binding = manager.prepare("child", parent).binding
+        val access = local.forExecution(binding, profile)
+        access.writeFile("~/workspace/state.txt", "CHILD_COMMIT\n")
+        val directory = File(binding.executionRoot)
+        assertEquals(0, command("git add state.txt && git -c user.name=Acceptance -c user.email=acceptance@example.invalid -c commit.gpgsign=false commit -m child", directory).exitCode)
+        assertFalse(binding.baseCommit == command("git rev-parse HEAD", directory).output.trim())
+        assertEquals(binding, repository.validate(rows.getValue("child").binding()))
+        repository.failed("child", binding)
+        assertEquals(SessionExecutionEntity.READY, rows.getValue("child").state)
+        assertEquals("CHILD_COMMIT\n", access.readFile("~/workspace/state.txt"))
+        assertEquals("PARENT_DIRTY\n", File(project, "state.txt").readText())
+    }
+
+    @Test fun interruptedTreeRevalidationPreservesDirtyBytesAndRecordedReadOnlyScope() = runTest {
+        File(project, "state.txt").writeText("PARENT_DIRTY\n")
+        val binding = manager.prepare("child", parent, emptySet()).binding
+        val access = local.forExecution(binding, profile)
+        access.writeFile("~/workspace/state.txt", "CHILD_DIRTY\n")
+        val original = rows.getValue("child").copy(state = SessionExecutionEntity.INTERRUPTED)
+        rows["child"] = original
+        calls.clear()
+        assertEquals(binding, manager.revalidate("child", binding.id))
+        assertEquals(original.copy(state = SessionExecutionEntity.READY), rows.getValue("child"))
+        assertEquals("CHILD_DIRTY\n", access.readFile("~/workspace/state.txt"))
+        assertEquals("PARENT_DIRTY\n", File(project, "state.txt").readText())
+        assertTrue(calls.all { it.startsWith("git rev-parse") })
+        repository.resolve("child")
+        assertEquals(emptySet<String>(), leases.pathsFor("child"))
+        assertEquals(binding, manager.revalidate("child", binding.id))
+    }
+
+    @Test fun unreadyTreeAtAnotherCommitCannotBeRecoveredButReadyTreeCanAdvance() = runTest {
+        val binding = manager.prepare("child", parent).binding
+        val directory = File(binding.executionRoot)
+        File(directory, "state.txt").writeText("COMMITTED\n")
+        assertEquals(0, command("git add state.txt && git -c user.name=Acceptance -c user.email=acceptance@example.invalid -c commit.gpgsign=false commit -m later", directory).exitCode)
+        assertEquals(binding, manager.revalidate("child", binding.id))
+        rows["child"] = rows.getValue("child").copy(state = SessionExecutionEntity.INTERRUPTED)
+        calls.clear()
+        val failure = runCatching { manager.revalidate("child", binding.id) }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("HEAD mismatch"))
+        assertEquals(SessionExecutionEntity.INTERRUPTED, rows.getValue("child").state)
+        assertEquals("COMMITTED\n", File(directory, "state.txt").readText())
+        assertTrue(calls.all { it.startsWith("git rev-parse") })
+    }
+
+    @Test fun oldUnrecordedScopeAndStaleExecutionIdCannotRecoverAWorktree() = runTest {
+        val binding = manager.prepare("child", parent).binding
+        val old = rows.getValue("child").copy(state = SessionExecutionEntity.FAILED, writePaths = null)
+        rows["child"] = old
+        calls.clear()
+        assertTrue(runCatching { manager.revalidate("child", binding.id) }.exceptionOrNull()?.message.orEmpty().contains("write scope"))
+        assertTrue(runCatching { manager.revalidate("child", "stale") }.isFailure)
+        assertEquals(old, rows.getValue("child"))
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test fun alteredReverseRegistrationCannotBeRecovered() = runTest {
+        val binding = manager.prepare("child", parent, setOf("src")).binding
+        val other = manager.prepare("other", parent).binding
+        val admin = File(File(requireNotNull(binding.gitCommonDir), "worktrees"), binding.id)
+        File(admin, "gitdir").writeText(File(other.executionRoot, ".git").path + "\n")
+        rows["child"] = rows.getValue("child").copy(state = SessionExecutionEntity.INTERRUPTED)
+        assertTrue(runCatching { manager.revalidate("child", binding.id) }.isFailure)
+        assertEquals(SessionExecutionEntity.INTERRUPTED, rows.getValue("child").state)
+        assertEquals(other, repository.validate(other))
+    }
+
+    @Test fun successfulGitCreationWithFailedReadyWriteCanBeExplicitlyRevalidated() = runTest {
+        failReadyWrite = true
+        val failure = runCatching { manager.prepare("child", parent, setOf("src")) }.exceptionOrNull()
+        assertTrue(failure is WorktreeManager.PreparationException)
+        val failed = rows.getValue("child")
+        assertEquals(SessionExecutionEntity.FAILED, failed.state)
+        assertEquals("[\"src\"]", failed.writePaths)
+        failReadyWrite = false
+        calls.clear()
+        val binding = manager.revalidate("child", failed.executionId)
+        assertEquals(SessionExecutionEntity.READY, rows.getValue("child").state)
+        assertEquals(failed.executionRoot, binding.executionRoot)
+        assertTrue(calls.all { it.startsWith("git rev-parse") })
     }
 
     @Test fun missingPointerIsNotTreatedAsTheParentWorkspace() = runTest {

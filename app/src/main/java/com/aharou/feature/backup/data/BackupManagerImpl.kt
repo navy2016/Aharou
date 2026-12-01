@@ -16,7 +16,6 @@ import com.aharou.feature.agent.data.local.dao.ChatSessionDao
 import com.aharou.feature.agent.data.local.dao.TodoItemDao
 import com.aharou.feature.agent.data.local.database.AgentDatabase
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
-import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
 import com.aharou.feature.agent.data.local.entity.TodoItemEntity
 import com.aharou.feature.agent.domain.mcp.McpConfigRepository
 import com.aharou.feature.agent.domain.mcp.McpManager
@@ -71,7 +70,6 @@ import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
 import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -112,6 +110,8 @@ class BackupManagerImpl @Inject constructor(
         prettyPrint = false
     }
 
+    private val executionSection = ExecutionBackupSection(database)
+    private val summarySection = ContextSummaryBackupSection(database)
     private val importStaging = BackupImportStaging(context.cacheDir)
     private val importMutex = Mutex()
     private lateinit var restoreChanges: BackupRestoreChanges
@@ -137,21 +137,33 @@ class BackupManagerImpl @Inject constructor(
 
     override suspend fun export(password: CharArray?, options: BackupOptions, output: OutputStream) {
         withContext(Dispatchers.IO) {
-            val pw = password?.takeIf { it.isNotEmpty() }
-            if (pw == null) {
-                // 明文备份直连调用方输出流，省掉一次「落临时文件再拷回」的往返。
-                writeTarGz(output, options)
-                return@withContext
-            }
-            val temp = createTempFile()
-            try {
-                FileOutputStream(temp).buffered().use { writeTarGz(it, options) }
-                FileInputStream(temp).buffered().use { input ->
-                    BackupCrypto.encryptStream(input, output, pw)
+            val snapshot = if (options.chatHistory) captureChatSnapshot() else null
+            snapshot.use {
+                val pw = password?.takeIf { it.isNotEmpty() }
+                if (pw == null) {
+                    writeTarGz(output, options, snapshot)
+                } else {
+                    val temp = createTempFile()
+                    try {
+                        FileOutputStream(temp).buffered().use { writeTarGz(it, options, snapshot) }
+                        FileInputStream(temp).buffered().use { input -> BackupCrypto.encryptStream(input, output, pw) }
+                    } finally {
+                        temp.delete()
+                    }
                 }
-            } finally {
-                temp.delete()
             }
+        }
+    }
+
+    private suspend fun captureChatSnapshot(sessionId: String? = null): ChatBackupSnapshot {
+        val snapshot = ChatBackupSnapshot.capture(database, agentMessageDao, context.cacheDir, json, sessionId)
+        try {
+            snapshot.restoreArchives(messageArchiveStore)
+            return snapshot
+        } catch (error: Throwable) {
+            snapshot.close()
+            if (error is ChatBackupSourceUnavailable) throw java.io.IOException(context.getString(R.string.backup_chat_source_unavailable), error)
+            throw error
         }
     }
 
@@ -159,53 +171,30 @@ class BackupManagerImpl @Inject constructor(
         withContext(Dispatchers.IO) { importStaging.prepare(input, password) }
 
     override suspend fun cleanupStaleStagingFiles() =
-        withContext(Dispatchers.IO) { importStaging.cleanupStale() }
+        withContext(Dispatchers.IO) {
+            importStaging.cleanupStale()
+            ChatBackupSnapshot.cleanupStale(context.cacheDir)
+        }
 
     override suspend fun exportSession(sessionId: String, output: OutputStream) {
         withContext(Dispatchers.IO) {
-            val session = chatSessionDao.getById(sessionId) ?: error("Session not found: $sessionId")
-            val temp = createTempFile()
-            try {
-                FileOutputStream(temp).use { fos ->
-                    GzipCompressorOutputStream(fos).use { gz ->
-                        TarArchiveOutputStream(gz).use { tar ->
-                            tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU)
-                            writeMetadataEntry(tar, BackupMetadata(
-                                schemaVersion = currentSchemaVersion(),
-                                appVersion = appVersionName(),
-                                createdAt = System.currentTimeMillis()
-                            ))
-                            writeJsonlFileEntry(tar, FILE_SESSIONS) { writer ->
-                                writer.writeLine(json.encodeToString(ChatSessionDto.serializer(), session.toDto()))
-                            }
-                            writeJsonlFileEntry(tar, FILE_MESSAGES) { writer ->
-                                var lastTs = 0L
-                                var lastId = ""
-                                while (true) {
-                                    val batch = agentMessageDao.getPageBySessionAfter(sessionId, lastTs, lastId, PAGE_SIZE)
-                                    if (batch.isEmpty()) break
-                                    messageArchiveStore.restoreAll(batch).forEach { writer.writeLine(json.encodeToString(AgentMessageDto.serializer(), it.toDto())) }
-                                    lastTs = batch.last().timestamp
-                                    lastId = batch.last().id
-                                }
-                            }
-                            writeJsonlFileEntry(tar, FILE_TODOS) { writer ->
-                                var lastTs = 0L
-                                var lastId = ""
-                                while (true) {
-                                    val batch = todoItemDao.getBySessionPageAfter(sessionId, lastTs, lastId, PAGE_SIZE)
-                                    if (batch.isEmpty()) break
-                                    batch.forEach { writer.writeLine(json.encodeToString(TodoItemDto.serializer(), it.toDto())) }
-                                    lastTs = batch.last().createdAt
-                                    lastId = batch.last().id
-                                }
+            captureChatSnapshot(sessionId).use { snapshot ->
+                val temp = createTempFile()
+                try {
+                    FileOutputStream(temp).use { fos ->
+                        GzipCompressorOutputStream(fos).use { gz ->
+                            TarArchiveOutputStream(gz).use { tar ->
+                                tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_GNU)
+                                writeMetadataEntry(tar, BackupMetadata(
+                                    schemaVersion = currentSchemaVersion(), appVersion = appVersionName(), createdAt = System.currentTimeMillis()))
+                                snapshot.writeTo(tar)
                             }
                         }
                     }
+                    FileInputStream(temp).use { it.copyTo(output) }
+                } finally {
+                    temp.delete()
                 }
-                FileInputStream(temp).use { it.copyTo(output) }
-            } finally {
-                temp.delete()
             }
         }
     }
@@ -239,6 +228,8 @@ class BackupManagerImpl @Inject constructor(
                                     val result = TarArchiveInputStream(plan.tarFile.inputStream().buffered()).use { tar ->
                                         restoreFromTar(tar, selectedWorkspaces, providerConflict)
                                     }
+                                    executionSection.restore(plan.tarFile, json)
+                                    summarySection.restore(plan.tarFile, json)
                                     publishRestoredArchives()
                                     restoreSettings.apply(plan.metadata, changes)
                                     importContext.ensureActive()
@@ -337,7 +328,7 @@ class BackupManagerImpl @Inject constructor(
 
     // ── 导出辅助 ──────────────────────────────────────────────
 
-    private suspend fun writeTarGz(output: OutputStream, options: BackupOptions) {
+    private suspend fun writeTarGz(output: OutputStream, options: BackupOptions, snapshot: ChatBackupSnapshot?) {
         output.bufferedNonClosing().use { fos ->
             GzipCompressorOutputStream(fos).use { gz ->
                 TarArchiveOutputStream(gz).use { tar ->
@@ -352,41 +343,7 @@ class BackupManagerImpl @Inject constructor(
                     if (options.workspaceFiles) {
                         writeWorkspaceEntries(tar)
                     }
-                    if (options.chatHistory) {
-                        writeJsonlFileEntry(tar, FILE_SESSIONS) { writer ->
-                            var lastTs = 0L
-                            var lastId = ""
-                            while (true) {
-                                val batch = chatSessionDao.getPageAfter(lastTs, lastId, PAGE_SIZE)
-                                if (batch.isEmpty()) break
-                                batch.forEach { writer.writeLine(json.encodeToString(ChatSessionDto.serializer(), it.toDto())) }
-                                lastTs = batch.last().updatedAt
-                                lastId = batch.last().id
-                            }
-                        }
-                        writeJsonlFileEntry(tar, FILE_MESSAGES) { writer ->
-                            var lastTs = 0L
-                            var lastId = ""
-                            while (true) {
-                                val batch = agentMessageDao.getPageAfter(lastTs, lastId, PAGE_SIZE)
-                                if (batch.isEmpty()) break
-                                messageArchiveStore.restoreAll(batch).forEach { writer.writeLine(json.encodeToString(AgentMessageDto.serializer(), it.toDto())) }
-                                lastTs = batch.last().timestamp
-                                lastId = batch.last().id
-                            }
-                        }
-                        writeJsonlFileEntry(tar, FILE_TODOS) { writer ->
-                            var lastTs = 0L
-                            var lastId = ""
-                            while (true) {
-                                val batch = todoItemDao.getPageAfter(lastTs, lastId, PAGE_SIZE)
-                                if (batch.isEmpty()) break
-                                batch.forEach { writer.writeLine(json.encodeToString(TodoItemDto.serializer(), it.toDto())) }
-                                lastTs = batch.last().createdAt
-                                lastId = batch.last().id
-                            }
-                        }
-                    }
+                    if (options.chatHistory) requireNotNull(snapshot).writeTo(tar)
                 }
             }
         }
@@ -414,6 +371,7 @@ class BackupManagerImpl @Inject constructor(
         maxNetworkRetries = if (options.appSettings) generalSettingsRepository.maxNetworkRetriesSnapshot() else 6,
         enterToSend = if (options.appSettings) generalSettingsRepository.enterToSendSnapshot() else false,
         compactionThresholdPercent = if (options.appSettings) generalSettingsRepository.compactionThresholdPercentSnapshot() else 90,
+        compactionTimeoutSec = if (options.appSettings) generalSettingsRepository.compactionTimeoutSec() else 120,
         softCompactionThresholdPercent = if (options.appSettings) generalSettingsRepository.softCompactionThresholdPercentSnapshot() else 55,
         sendFileMaxSizeMb = if (options.appSettings) generalSettingsRepository.sendFileMaxSizeMbSnapshot() else 100,
         deleteExternalWorkspaceSessions = if (options.appSettings) generalSettingsRepository.deleteExternalWorkspaceSessionsSnapshot() else false,
@@ -437,31 +395,6 @@ class BackupManagerImpl @Inject constructor(
         tar.putArchiveEntry(entry)
         tar.write(content)
         tar.closeArchiveEntry()
-    }
-
-    /**
-     * 先将 jsonl 写入一个临时文件，获取确切的 [File.length] 设置 TarArchiveEntry.size，
-     * 然后流式拷入 TarArchiveOutputStream，避免在 Header 中 size 设为 0 导致写入越界异常。
-     */
-    private suspend fun writeJsonlFileEntry(
-        tar: TarArchiveOutputStream,
-        entryName: String,
-        block: suspend (JsonlWriter) -> Unit
-    ) {
-        val tmp = createTempFile()
-        try {
-            FileOutputStream(tmp).use { fos ->
-                val writer = JsonlWriter(fos)
-                block(writer)
-                writer.flush()
-            }
-            val entry = TarArchiveEntry(entryName).apply { size = tmp.length() }
-            tar.putArchiveEntry(entry)
-            FileInputStream(tmp).use { fis -> fis.copyTo(tar) }
-            tar.closeArchiveEntry()
-        } finally {
-            tmp.delete()
-        }
     }
 
     // ── 工作区文件备份 ──────────────────────────────────────────
@@ -559,9 +492,7 @@ class BackupManagerImpl @Inject constructor(
                     val count = restoreJsonl(tar, ChatSessionDto.serializer()) { dtos ->
                         chatSessionDao.upsertAll(
                             dtos.map { dto ->
-                                dto.copy(
-                                    workspacePath = resolveSessionWorkspace(dto.workspacePath, restoreMapping)
-                                ).toEntity()
+                                executionSection.session(dto) { resolveSessionWorkspace(it, restoreMapping) }
                             }
                         )
                     }
@@ -621,7 +552,7 @@ class BackupManagerImpl @Inject constructor(
             val restoreMapping = mutableMapOf<String, Workspace>()
             chatSessionDao.upsertAll(
                 snapshot.chatSessions.map {
-                    it.copy(workspacePath = resolveSessionWorkspace(it.workspacePath, restoreMapping)).toEntity()
+                    executionSection.session(it) { path -> resolveSessionWorkspace(path, restoreMapping) }
                 }
             )
         }
@@ -783,6 +714,7 @@ class BackupManagerImpl @Inject constructor(
     }
 
     private suspend fun prepareRestoredMessage(entity: AgentMessageEntity): AgentMessageEntity {
+        require(agentMessageDao.getMessageById(entity.id)?.sessionId?.let { it == entity.sessionId } != false) { "Message identity belongs to another session" }
         return restoreArchiveStore.prepareForStorage(entity)
     }
 
@@ -892,25 +824,6 @@ class BackupManagerImpl @Inject constructor(
     private fun RemoteMountEntity.toDto() = RemoteMountDto(id, connectionId, remotePath, localMountPath, isActive, autoConnect)
     private fun RemoteMountDto.toEntity() = RemoteMountEntity(id, connectionId, remotePath, localMountPath, isActive, autoConnect)
 
-    private fun ChatSessionEntity.toDto() = ChatSessionDto(
-        id = id, title = title, createdAt = createdAt, updatedAt = updatedAt, workspacePath = workspacePath,
-        mode = mode, modeBeforePlan = modeBeforePlan, reasoningEffort = reasoningEffort, providerId = providerId,
-        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType
-    )
-
-    private fun ChatSessionDto.toEntity() = ChatSessionEntity(
-        id = id, title = title, createdAt = createdAt, updatedAt = updatedAt, workspacePath = workspacePath,
-        mode = mode, modeBeforePlan = modeBeforePlan, reasoningEffort = reasoningEffort, providerId = providerId,
-        model = model, isPinned = isPinned, parentId = parentId, subagentType = subagentType
-    )
-
-    private fun AgentMessageEntity.toDto() = AgentMessageDto(
-        id, sessionId, role, content, timestamp, toolCallsJson, toolCallId, toolName, toolArgs,
-        isError, reasoning, signature, attachmentsJson, isCompacted, isContextSummary, isCompactionMarker,
-        thinkingBlocksJson, isContextExcluded, compactedBySummaryId,
-        error, variantGroupId, variantIndex
-    )
-
     private fun AgentMessageDto.toEntity(): AgentMessageEntity {
         val summary = isContextSummary || (role == "ASSISTANT" && content.startsWith(
             com.aharou.feature.agent.domain.model.CONTEXT_SUMMARY_LEGACY_PREFIX
@@ -947,7 +860,6 @@ class BackupManagerImpl @Inject constructor(
         }
     }
 
-    private fun TodoItemEntity.toDto() = TodoItemDto(id, sessionId, subject, description, status, priority, order, createdAt, updatedAt)
     private fun TodoItemDto.toEntity() = TodoItemEntity(id, sessionId, subject, description, status, priority, order, createdAt, updatedAt)
 
     private companion object {
@@ -959,21 +871,5 @@ class BackupManagerImpl @Inject constructor(
         const val FILE_TODOS = "todoItems.jsonl"
         const val FILE_LEGACY_SNAPSHOT = "snapshot.json"
         const val WORKSPACE_PREFIX = "workspaces/"
-    }
-}
-
-/** 带内部缓冲的 jsonl 写入器：行缓冲满 64KB 时刷入 tar 流，避免逐行写系统调用。 */
-private class JsonlWriter(private val out: OutputStream) {
-    private val buffer = ByteArrayOutputStream(64 * 1024)
-
-    fun writeLine(line: String) {
-        buffer.write(line.toByteArray(Charsets.UTF_8))
-        buffer.write('\n'.code)
-        if (buffer.size() >= 64 * 1024) flush()
-    }
-
-    fun flush() {
-        buffer.writeTo(out)
-        buffer.reset()
     }
 }

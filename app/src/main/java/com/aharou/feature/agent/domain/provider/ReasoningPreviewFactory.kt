@@ -57,7 +57,7 @@ fun buildReasoningPreview(
     val base = JsonObject()
     when (transport) {
         ReasoningTransport.ANTHROPIC -> {
-            base.addProperty("max_tokens", limits.maxOutputTokens?.takeIf { it > 0 } ?: 16384)
+            base.addProperty("max_tokens", limits.maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_ANTHROPIC_OUTPUT_TOKENS)
             limits.temperature?.let { base.addProperty("temperature", it) }
         }
         ReasoningTransport.OPENAI_CHAT -> {
@@ -73,13 +73,18 @@ fun buildReasoningPreview(
         }
         else -> Unit
     }
-    val generated = ReasoningRequestResolver.apply(base, resolution, transport)
+    val limited = mergeCustomRequestBody(base, outputLimitParameters(actualModel, transport, limits.maxOutputTokens))
+    val generated = ReasoningRequestResolver.apply(limited, resolution, transport)
     val custom = mergeCustomRequestOverrides(global, providerRequest, modelRequest).body
+    if (transport == ReasoningTransport.OPENAI_CHAT) {
+        if (custom?.has("max_tokens") == true) generated.remove("max_completion_tokens")
+        if (custom?.has("max_completion_tokens") == true) generated.remove("max_tokens")
+    }
     val body = custom?.let { mergeCustomRequestBody(generated, it) } ?: generated
     val paths = linkedSetOf(
         "reasoning_effort", "reasoning", "thinking", "output_config.effort", "enable_thinking", "thinking_budget",
         "generationConfig.thinkingConfig", "generation_config.thinking_level", "generation_config.thinking_summaries",
-        "temperature", "max_tokens", "generationConfig.maxOutputTokens", "generation_config.max_output_tokens",
+        "temperature", "max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig.maxOutputTokens", "generation_config.max_output_tokens",
     )
     config.patches[effort]?.entrySet()?.forEach { (key, _) ->
         if (key !in setOf("generationConfig", "generation_config", "output_config", "messages", "input", "contents")) paths += key
@@ -148,7 +153,7 @@ private fun maskPreviewValue(value: JsonElement, path: String): JsonElement = wh
         val knownPath = path.substringAfterLast('.') in setOf(
             "reasoning_effort", "effort", "type", "display", "thinkingLevel", "thinking_level", "thinking_summaries",
             "budget_tokens", "thinkingBudget", "thinking_budget", "includeThoughts", "enable_thinking", "max_tokens",
-            "maxOutputTokens", "max_output_tokens", "temperature", "enabled",
+            "maxOutputTokens", "max_output_tokens", "max_completion_tokens", "temperature", "enabled",
         )
         if (knownPath && (primitive.isBoolean || primitive.isNumber || primitive.asString.lowercase() in previewLiterals)) value
         else JsonPrimitive(CONFIG_MASK_TEXT)

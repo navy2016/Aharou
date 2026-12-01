@@ -25,6 +25,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 internal class LlmStreamCall(
     private val sessionId: String?,
@@ -35,6 +36,7 @@ internal class LlmStreamCall(
     private val persistence: MessagePersistenceUseCase,
     private val records: LlmCallRecordDao,
     private val emit: suspend (AgentEvent) -> Unit,
+    private val historyMutation: Long? = null,
 ) {
     val messageId = UUID.randomUUID().toString()
     private val startedElapsed = SystemClock.elapsedRealtime()
@@ -188,7 +190,11 @@ internal class LlmStreamCall(
             messageId, CompletableDeferred()).also { cachedSnapshot = it }
     }
 
+    private fun sourceChanged(): Boolean = historyMutation != null && sessionId != null &&
+        persistence.mutationVersion(sessionId) != historyMutation
+
     suspend fun publishSnapshot() {
+        if (sourceChanged()) return
         val snapshot = snapshot()
         if (!snapshot.hasSnapshotData()) return
         if (!snapshotSent) {
@@ -221,12 +227,17 @@ internal class LlmStreamCall(
     }
 
     private suspend fun persistUnconfirmed(sessionId: String) {
+        if (sourceChanged()) return
         val snapshot = snapshot()
         if (!snapshot.hasSnapshotData() || snapshot.persistenceConfirmed()) return
-        persistence.persist(sessionId, MessageRole.ASSISTANT, snapshot.content, id = messageId,
-            reasoning = snapshot.reasoning, toolCalls = snapshot.toolCalls, signature = snapshot.signature,
-            thinkingBlocksJson = snapshot.thinkingBlocksJson, attachments = snapshot.attachments,
-            inputTokens = snapshot.inputTokens, outputTokens = snapshot.outputTokens, cachedInputTokens = snapshot.cachedInputTokens)
+        val guard = historyMutation?.let { com.aharou.feature.agent.domain.session.HistoryMutationContext(sessionId, it) }
+            ?: kotlin.coroutines.EmptyCoroutineContext
+        withContext(guard) {
+            persistence.persist(sessionId, MessageRole.ASSISTANT, snapshot.content, id = messageId,
+                reasoning = snapshot.reasoning, toolCalls = snapshot.toolCalls, signature = snapshot.signature,
+                thinkingBlocksJson = snapshot.thinkingBlocksJson, attachments = snapshot.attachments,
+                inputTokens = snapshot.inputTokens, outputTokens = snapshot.outputTokens, cachedInputTokens = snapshot.cachedInputTokens)
+        }
         snapshot.persisted?.complete(Unit)
     }
 

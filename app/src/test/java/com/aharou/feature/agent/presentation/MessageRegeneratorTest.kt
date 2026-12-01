@@ -31,19 +31,9 @@ class MessageRegeneratorTest {
     @Before fun prepare() {
         coEvery { dao.getMessagesBySessionOnce("session") } coAnswers { records.sortedBy { it.timestamp }.toList() }
         coEvery { persistence.restore(any()) } coAnswers { firstArg() }
-        coEvery { dao.assignVariant(any(), any(), any(), any()) } coAnswers {
-            val ids = firstArg<List<String>>()
-            val group = secondArg<String>()
-            val index = thirdArg<Int>()
-            val excluded = arg<Boolean>(3)
-            records.indices.forEach { i ->
-                if (records[i].id in ids) records[i] = records[i].copy(variantGroupId = group, variantIndex = index, isContextExcluded = excluded)
-            }
-        }
-        coEvery { dao.updateContextExcluded(any(), any()) } coAnswers {
-            val ids = firstArg<List<String>>()
-            val excluded = secondArg<Boolean>()
-            records.indices.forEach { i -> if (records[i].id in ids) records[i] = records[i].copy(isContextExcluded = excluded) }
+        coEvery { persistence.updateVariants("session", any(), any()) } coAnswers {
+            val updated = thirdArg<(List<AgentMessageEntity>) -> List<AgentMessageEntity>>()(records.toList()).associateBy { it.id }
+            records.indices.forEach { i -> updated[records[i].id]?.let { records[i] = it } }
         }
         regenerator = MessageRegenerator(dao, persistence)
     }
@@ -137,6 +127,19 @@ class MessageRegeneratorTest {
         assertEquals("group" to 0, selections.single())
     }
 
+    @Test fun attachmentReloadFailureRestoresTheOriginalAnswerBeforeReporting() = runTest {
+        records += listOf(user(), reply())
+        val failure = java.io.IOException("worktree image unavailable")
+        val caught = runCatching {
+            regenerator.regenerate("session", "user", {}, { throw failure }, { group, position -> selections += group to position })
+        }.exceptionOrNull()
+        org.junit.Assert.assertSame(failure, caught)
+        assertFalse(records.single { it.id == "reply" }.isContextExcluded)
+        assertEquals(1, records.count { it.role == "USER" })
+        assertEquals(2, records.size)
+        assertEquals("reply" to 0, selections.single())
+    }
+
     @Test fun sparseVariantIndicesSelectCorrectPosition() = runTest {
         records += user()
         records += reply("first", 2).copy(variantGroupId = "group", variantIndex = 0, isContextExcluded = true)
@@ -156,6 +159,31 @@ class MessageRegeneratorTest {
         started.await()
         job.cancelAndJoin()
         assertFalse(records.single { it.id == "reply" }.isContextExcluded)
+    }
+
+    @Test fun failedGenerationDoesNotOverrideAConcurrentVariantSelection() = runTest {
+        records += user()
+        records += reply("old", 2).copy(variantGroupId = "g")
+        records += reply("selected", 3).copy(variantGroupId = "g", variantIndex = 1, isContextExcluded = true)
+        regenerator.regenerate("session", "user", {}, {
+            records.indices.forEach { i -> if (records[i].id == "selected") records[i] = records[i].copy(isContextExcluded = false) }
+        }, { group, position -> selections += group to position })
+        assertTrue(records.single { it.id == "old" }.isContextExcluded)
+        assertFalse(records.single { it.id == "selected" }.isContextExcluded)
+        assertTrue(selections.isEmpty())
+    }
+
+    @Test fun summariesAndMarkersNeverBecomeAnswerVariants() = runTest {
+        val marker = user("marker", 3).copy(isCompactionMarker = true)
+        val summary = reply("summary", 4).copy(isContextSummary = true)
+        records += listOf(user(), reply(), marker, summary)
+        regenerator.regenerate("session", "user", {}, {
+            records += reply("new", 5)
+            records += user("next-marker", 6).copy(isCompactionMarker = true)
+            records += reply("next-summary", 7).copy(isContextSummary = true)
+        }, { _, _ -> })
+        assertTrue(records.filter { it.isContextSummary || it.isCompactionMarker }.all { it.variantGroupId == null && !it.isContextExcluded })
+        assertTrue(records.single { it.id == "new" }.variantGroupId != null)
     }
 
     @Test fun duplicateClicksDoNotStartConcurrentRegeneration() = runTest {

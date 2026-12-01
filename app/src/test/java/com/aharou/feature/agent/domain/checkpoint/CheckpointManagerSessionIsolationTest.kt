@@ -10,6 +10,7 @@ import com.aharou.feature.workspace.domain.sha256Fingerprint
 import kotlinx.coroutines.test.runTest
 import io.mockk.mockk
 import io.mockk.coEvery
+import io.mockk.coVerify
 import com.aharou.feature.agent.domain.execution.ExecutionBinding
 import com.aharou.feature.agent.domain.execution.SessionExecutionRepository
 import com.aharou.feature.agent.domain.tool.WorkspaceFileLock
@@ -21,6 +22,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
 import java.io.InputStream
@@ -86,6 +88,68 @@ class CheckpointManagerSessionIsolationTest {
 
         assertTrue(File(path).exists())
         assertEquals("A 新建的文件", File(path).readText())
+    }
+
+    @Test fun emptyRewindRangeExcludesEarlierAndOtherSessionSnapshots() = runTest {
+        val earlierFile = File(workspace, "earlier.txt").apply { writeText("before") }
+        manager.createCheckpoint("sessionA", "earlier", "earlier", binding("executionA"))
+        agentWrite(earlierFile, "AI earlier")
+        val target = manager.createCheckpoint("sessionA", "empty", "empty", binding("executionA"))
+        val otherFile = File(workspace, "other-session.txt").apply { writeText("other") }
+        manager.createCheckpoint("sessionB", "other", "other", binding("executionB"))
+        manager.beforeFileModified("sessionB", otherFile.path)
+
+        assertFalse(manager.hasRewindSnapshots("sessionA", target.id))
+        assertEquals("AI earlier", earlierFile.readText()); assertEquals("other", otherFile.readText())
+        assertTrue(manager.listUndoRecords("sessionA").isEmpty())
+        assertEquals(target.id, manager.beforeFileModified("sessionA", earlierFile.path))
+    }
+
+    @Test fun emptyTargetIncludesSnapshotsFromLaterCheckpoints() = runTest {
+        val target = manager.createCheckpoint("sessionA", "empty", "empty", binding("executionA"))
+        assertFalse(manager.hasRewindSnapshots("sessionA", target.id))
+        val file = File(workspace, "later.txt").apply { writeText("base") }
+        val later = manager.createCheckpoint("sessionA", "later", "later", binding("executionA"))
+        agentWrite(file, "AI later")
+
+        assertTrue(dao.getFileSnapshotsForCheckpoint(target.id).isEmpty())
+        assertTrue(manager.hasRewindSnapshots("sessionA", target.id))
+        assertTrue(manager.hasRewindSnapshots("sessionA", later.id))
+        assertEquals("AI later", file.readText()); assertTrue(manager.listUndoRecords("sessionA").isEmpty())
+    }
+
+    @Test fun checkingSnapshotExistenceDoesNotOpenTheExecutionWorkspace() = runTest {
+        val target = manager.createCheckpoint("sessionA", "recorded", "recorded", binding("executionA"))
+        dao.insertFileSnapshot(CheckpointFileSnapshotEntity("snapshot", target.id, "recorded.txt", "absent", "MODIFY", resourceKey = "key"))
+        coEvery { executions.validate(any()) } throws java.io.IOException("workspace unavailable")
+
+        assertTrue(manager.hasRewindSnapshots("sessionA", target.id))
+        coVerify(exactly = 0) { executions.getExecution(any()) }
+        coVerify(exactly = 0) { executions.validate(any()) }
+        assertFalse(File(filesDir, "checkpoints").exists())
+    }
+
+    @Test fun zeroPreviewCountsDoNotEraseAnExistingSnapshot() = runTest {
+        val target = manager.createCheckpoint("sessionA", "create", "create", binding("executionA"))
+        val file = File(workspace, "not-written.txt")
+        manager.beforeFileModified("sessionA", file.path)
+        val preview = manager.previewRewindDiff("sessionA", target.id)
+        assertEquals(0, preview.restoreFileCount); assertEquals(0, preview.conflictCount)
+        assertTrue(preview.files.isEmpty())
+        assertTrue(manager.hasRewindSnapshots("sessionA", target.id))
+        assertFalse(file.exists()); assertTrue(manager.listUndoRecords("sessionA").isEmpty())
+    }
+
+    @Test fun missingOrForeignCheckpointCannotBeReportedAsAnEmptyRange() = runTest {
+        val foreign = manager.createCheckpoint("sessionB", "other", "other", binding("executionB"))
+        for (id in listOf("missing", foreign.id)) {
+            try {
+                manager.hasRewindSnapshots("sessionA", id)
+                fail("Expected unavailable checkpoint")
+            } catch (_: CheckpointManager.TargetUnavailable) {
+                assertTrue(manager.listUndoRecords("sessionA").isEmpty())
+            }
+        }
     }
 
     @Test
@@ -270,6 +334,7 @@ class CheckpointManagerSessionIsolationTest {
         val file = File(workspace, "legacy.txt").apply { writeText("current") }
         val cp = manager.createCheckpoint("sessionA", "legacy", "legacy")
         dao.insertFileSnapshot(CheckpointFileSnapshotEntity("legacy-snapshot", cp.id, file.path, "missing", "CREATE"))
+        assertTrue(manager.hasRewindSnapshots("sessionA", cp.id))
         assertEquals(listOf(file.path), manager.restoreCodeToCheckpoint("sessionA", cp.id).conflicts)
         assertEquals("current", file.readText())
     }
@@ -361,6 +426,7 @@ class CheckpointManagerSessionIsolationTest {
         repeat(201) { i -> dao.insertFileSnapshot(CheckpointFileSnapshotEntity("s$i", cp.id, "missing$i", "absent", "MODIFY", resourceKey = "key$i")) }
         val preview = manager.previewRewindDiff("sessionA", cp.id)
         assertTrue(preview.truncated); assertEquals(200, preview.conflictCount)
+        assertTrue(manager.hasRewindSnapshots("sessionA", cp.id))
         assertEquals(201, manager.restoreCodeToCheckpoint("sessionA", cp.id).conflicts.size)
     }
 

@@ -74,6 +74,28 @@ class WorktreeManagerTest {
     }
 
     @Test
+    fun writeScopeIsRecordedBeforeAnyGitCommand() = runTest {
+        val manager = manager()
+        coEvery { engine.runCommandSyncUnbounded(any(), any(), any(), any()) } answers {
+            coVerify(exactly = 1) { executions.attach("child", any(), SessionExecutionEntity.PREPARING, setOf("src")) }
+            CommandResult(gitMetadata(firstArg(), arg(3)), 0)
+        }
+        manager.prepare("child", parent, setOf("src"))
+    }
+
+    @Test
+    fun pipelineParentIsRegisteredBeforeAnyGitCommand() = runTest {
+        val manager = manager()
+        coEvery { engine.runCommandSyncUnbounded(any(), any(), any(), any()) } answers {
+            coVerify(exactly = 1) { executions.attachPipeline("pipeline:one", "parent", any()) }
+            CommandResult(gitMetadata(firstArg(), arg(3)), 0)
+        }
+        val prepared = manager.preparePipeline("pipeline:one", "parent", parent)
+        coVerify(exactly = 1) { executions.ready("pipeline:one", prepared.binding) }
+        coVerify(exactly = 0) { executions.attach("pipeline:one", any(), any(), any()) }
+    }
+
+    @Test
     fun gitFailureMarksPreparationFailedAndDoesNotRunInTheParentAsFallback() = runTest {
         val manager = manager()
         coEvery { engine.runCommandSyncUnbounded(any(), any(), any(), any()) } answers {

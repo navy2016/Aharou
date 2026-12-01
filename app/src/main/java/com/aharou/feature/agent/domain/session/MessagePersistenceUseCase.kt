@@ -1,11 +1,14 @@
 package com.aharou.feature.agent.domain.session
 
+import androidx.room.withTransaction
 import com.aharou.feature.agent.data.local.dao.AgentMessageDao
 import com.aharou.feature.agent.data.local.dao.ChatSearchMatch
 import com.aharou.feature.agent.data.local.dao.ChatSessionDao
 import com.aharou.feature.agent.data.local.dao.toEntity
 import com.aharou.feature.agent.data.local.database.AgentDatabase
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
+import com.aharou.feature.agent.data.local.entity.ChatSessionEntity
+import com.aharou.feature.agent.data.local.entity.SessionExecutionEntity
 import com.aharou.feature.agent.domain.model.AgentMessage
 import com.aharou.feature.agent.domain.model.CONTEXT_COMPACTION_MARKER
 import com.aharou.feature.agent.domain.model.CONTEXT_SUMMARY_LEGACY_PREFIX
@@ -36,6 +39,18 @@ class MessagePersistenceUseCase @Inject constructor(
     private val messageArchiveStore: MessageArchiveStore
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    internal val summaryStore by lazy { ContextSummaryStore(agentDatabase) }
+    private val messageMutations by lazy { ContextMessageMutations(agentDatabase, summaryStore, messageArchiveStore, ::invalidateMutation) }
+    private val mutationVersions = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val nextMutation = java.util.concurrent.atomic.AtomicLong()
+
+    fun mutationVersion(sessionId: String): Long = mutationVersions[sessionId] ?: 0L
+
+    // 数据库写锁释放前撤销旧轮写入权；事务若回滚也不复用已观察过中间状态的轮次。
+    private fun invalidateMutation(sessionId: String) {
+        mutationVersions[sessionId] = nextMutation.incrementAndGet()
+        invalidateHistory(sessionId)
+    }
 
     /** 惰性取会话 DAO：仅在隐身判定时用到，非隐身路径不初始化。 */
     private val chatSessionDao: ChatSessionDao by lazy { agentDatabase.chatSessionDao() }
@@ -63,7 +78,7 @@ class MessagePersistenceUseCase @Inject constructor(
 
     init {
         agentDatabase.invalidationTracker.addObserver(
-            object : androidx.room.InvalidationTracker.Observer(arrayOf("agent_messages")) {
+            object : androidx.room.InvalidationTracker.Observer(arrayOf("agent_messages", "context_summaries", "context_summary_sources")) {
                 override fun onInvalidated(tables: Set<String>) {
                     dbVersion.incrementAndGet()
                 }
@@ -147,13 +162,19 @@ class MessagePersistenceUseCase @Inject constructor(
             isCompacted = isCompacted,
             isContextExcluded = isContextExcluded
         )
+        val expected = currentCoroutineContext()[HistoryMutationContext]?.takeIf { it.sessionId == sessionId }
+        if (expected != null && mutationVersion(sessionId) != expected.version) return
         if (GhostModeStore.isGhost(chatSessionDao, sessionId)) {
             // 隐身会话：不落库、不归档，只留一份内存副本供本轮上下文与当前界面使用。
             GhostModeStore.appendGhost(sessionId, ghostProjection(entity))
             invalidateHistory(sessionId)
             return
         }
-        agentMessageDao.insert(prepareForStorage(entity))
+        val stored = prepareForStorage(entity)
+        if (expected == null) agentMessageDao.insert(stored)
+        else agentDatabase.withTransaction {
+            if (mutationVersion(sessionId) == expected.version && chatSessionDao.getById(sessionId) != null) agentMessageDao.insert(stored)
+        }
         invalidateHistory(sessionId)
     }
 
@@ -251,47 +272,97 @@ class MessagePersistenceUseCase @Inject constructor(
     }
 
     suspend fun rewindConversation(sessionId: String, cutoff: Long) {
-        val removed = agentMessageDao.getMessagesBySessionOnce(sessionId).filter {
-            it.timestamp >= cutoff || it.isContextSummary || it.isCompactionMarker
-        }
-        agentMessageDao.rewindConversation(sessionId, cutoff)
-        invalidateHistory(sessionId)
-        removed.forEach { messageArchiveStore.deleteMessage(it.sessionId, it.id) }
+        messageMutations.deleteFrom(sessionId, cutoff)
     }
 
-    suspend fun deleteMessagesFromTimestamp(sessionId: String, timestamp: Long) {
-        val removed = agentMessageDao.getMessagesBySessionOnce(sessionId).filter { it.timestamp >= timestamp }
-        agentMessageDao.deleteMessagesFromTimestamp(sessionId, timestamp)
-        invalidateHistory(sessionId)
-        removed.forEach { messageArchiveStore.deleteMessage(it.sessionId, it.id) }
-    }
+    suspend fun deleteMessagesFromTimestamp(sessionId: String, timestamp: Long) = rewindConversation(sessionId, timestamp)
 
     suspend fun deleteMessage(messageId: String) {
-        val message = agentMessageDao.getMessageById(messageId) ?: return
-        val removed = if (message.role == MessageRole.USER.name) {
-            agentMessageDao.getMessagesBySessionOnce(message.sessionId).filter { it.timestamp > message.timestamp }
-        } else emptyList()
-        if (message.role == MessageRole.USER.name) {
-            agentMessageDao.deleteMessagesAfterTimestamp(message.sessionId, message.timestamp)
-        }
-        agentMessageDao.deleteMessageById(messageId)
-        invalidateHistory(message.sessionId)
-        (removed + message).forEach { messageArchiveStore.deleteMessage(it.sessionId, it.id) }
+        messageMutations.delete(messageId)
     }
 
     suspend fun updateContent(messageId: String, newContent: String) {
-        val entity = agentMessageDao.getMessageById(messageId) ?: return
-        val stored = prepareForStorage(entity.copy(
-            content = newContent,
-            reasoning = null,
-            toolCallsJson = null,
-            toolArgs = null,
-            signature = null,
-            thinkingBlocksJson = null,
-            attachmentsJson = null
-        ))
-        agentMessageDao.updateMessageContent(messageId, stored.content)
-        invalidateHistory(entity.sessionId)
+        messageMutations.edit(messageId, newContent)
+    }
+
+    suspend fun selectVariant(sessionId: String, groupId: String, position: Int): Int? =
+        messageMutations.selectVariant(sessionId, groupId, position)
+
+    suspend fun deleteVariant(sessionId: String, groupId: String, position: Int): Int? =
+        messageMutations.deleteVariant(sessionId, groupId, position)
+
+    internal suspend fun updateVariants(sessionId: String, changedSources: Set<String> = emptySet(), block: (List<AgentMessageEntity>) -> List<AgentMessageEntity>) {
+        messageMutations.updateVariants(sessionId, changedSources, block)
+    }
+
+    private data class ForkSnapshot(
+        val session: ChatSessionEntity,
+        val execution: SessionExecutionEntity?,
+        val rows: List<AgentMessageEntity>,
+        val plan: ContextSummaryFork,
+    )
+
+    internal suspend fun forkSession(sourceId: String, prefix: List<AgentMessageEntity>, target: ChatSessionEntity) {
+        val snapshot = agentDatabase.withTransaction {
+            val session = checkNotNull(chatSessionDao.getById(sourceId)) { "Fork session no longer exists" }
+            val all = agentMessageDao.getMessagesBySessionOnce(sourceId)
+            check(all.take(prefix.size) == prefix) { "Fork source changed" }
+            ForkSnapshot(session, agentDatabase.sessionExecutionDao().get(sourceId), all,
+                planSummaryFork(all, prefix, agentDatabase.contextSummaryDao().records(sourceId),
+                    agentDatabase.contextSummaryDao().sources(sourceId), target.id))
+        }
+        val plan = snapshot.plan
+        val originals = snapshot.rows.associateBy { it.id }
+        // 先读完整归档，再换消息身份；缺失时保留明确的不完整提示，不沿用相关摘要。
+        val copied = plan.messages.map { copy ->
+            val source = originals.getValue(plan.originalIds.getValue(copy.id))
+            val restored = restore(source)
+            prepareForStorage(copy.copy(content = restored.content, reasoning = restored.reasoning,
+                toolCallsJson = restored.toolCallsJson, toolArgs = restored.toolArgs, signature = restored.signature,
+                thinkingBlocksJson = restored.thinkingBlocksJson, attachmentsJson = restored.attachmentsJson))
+        }
+        agentDatabase.withTransaction {
+            val latest = agentMessageDao.getMessagesBySessionOnce(sourceId)
+            check(latest == snapshot.rows) { "Fork source changed" }
+            val source = checkNotNull(chatSessionDao.getById(sourceId)) { "Fork session no longer exists" }
+            val executions = agentDatabase.sessionExecutionDao()
+            check(source.workspacePath == snapshot.session.workspacePath &&
+                source.executionBindingRequired == snapshot.session.executionBindingRequired &&
+                executions.get(sourceId) == snapshot.execution) { "Fork execution changed" }
+            check(chatSessionDao.getById(target.id) == null && executions.get(target.id) == null) { "Fork session changed" }
+            chatSessionDao.upsert(target.copy(workspacePath = source.workspacePath.ifBlank { target.workspacePath },
+                executionBindingRequired = source.executionBindingRequired || snapshot.execution != null,
+                totalInputTokens = copied.sumOf { it.inputTokens }, totalOutputTokens = copied.sumOf { it.outputTokens }, lastInputTokens = 0))
+            // 直接复制登记，避免 DB → 执行仓库锁反序；副本不拥有原准备任务，不能继承 PREPARING 的发布权。
+            snapshot.execution?.let { execution ->
+                val state = if (execution.state == SessionExecutionEntity.PREPARING) SessionExecutionEntity.INTERRUPTED else execution.state
+                check(executions.insert(execution.copy(sessionId = target.id, ownerKind = SessionExecutionEntity.SESSION,
+                    ownerSessionId = target.id, createdAt = target.createdAt, state = state)) >= 0) { "Fork execution already exists" }
+            }
+            agentMessageDao.insertAll(copied)
+            plan.records.forEach { agentDatabase.contextSummaryDao().insertRecord(it) }
+            agentDatabase.contextSummaryDao().insertSources(plan.sources)
+            summaryStore.repair(target.id)
+        }
+        invalidateHistory(target.id)
+    }
+
+    internal suspend fun captureCompaction(sessionId: String, ids: List<String>, anchorId: String): CompactionSourceSnapshot? =
+        summaryStore.capture(sessionId, ids, anchorId)
+
+    internal suspend fun compactionHistory(snapshot: CompactionSourceSnapshot): List<AgentMessage> =
+        buildHistoryRows(snapshot.rows.filter { it.id in snapshot.sourceIds }, SessionUseCase.PENDING_TOOL_MARKER, strictArchives = true)
+
+    internal suspend fun commitCompaction(snapshot: CompactionSourceSnapshot, pair: List<AgentMessageEntity>): Boolean =
+        summaryStore.commit(snapshot, pair).also { if (it) invalidateHistory(snapshot.sessionId) }
+
+    internal suspend fun historyAfterCompaction(snapshot: CompactionSourceSnapshot, runtimeTail: List<AgentMessage>): List<AgentMessage> {
+        val rows = agentDatabase.withTransaction {
+            summaryStore.repair(snapshot.sessionId)
+            agentMessageDao.getMessagesBySessionOnce(snapshot.sessionId)
+        }
+        val rebuilt = buildHistoryRows(rows.filter { !it.isCompacted && !it.isContextExcluded }, SessionUseCase.PENDING_TOOL_MARKER)
+        return mergeCompactionHistory(snapshot, rows, rebuilt, runtimeTail)
     }
 
     companion object {
@@ -402,16 +473,25 @@ class MessagePersistenceUseCase @Inject constructor(
     }
 
     private suspend fun buildHistoryUncached(sessionId: String, pendingToolMarker: String): List<AgentMessage> {
-        val stored = agentMessageDao.getHistoryRowsBySessionOnce(sessionId)
-            .map { it.toEntity() }
-            .filter { !it.isCompacted && !it.isContextExcluded }
+        val stored = agentDatabase.withTransaction {
+            summaryStore.repair(sessionId)
+            agentMessageDao.getHistoryRowsBySessionOnce(sessionId).map { it.toEntity() }
+                .filter { !it.isCompacted && !it.isContextExcluded }
+        }
         val ghost = GhostModeStore.ghostMessages(sessionId)
             .filter { !it.isCompacted && !it.isContextExcluded }
         // 回放只要「解析得动、拼得进上下文」的量：超长字段有界读回（带截断标记），
         // 否则几千条消息的会话会在每轮 LLM 调用前把档案里所有大字段同时拉上堆。
         val ordered = if (ghost.isEmpty()) stored
         else (stored + ghost).sortedWith(compareBy({ it.timestamp }, { it.id }))
-        val entities = ordered.map { messageArchiveStore.restoreBounded(it, MAX_HISTORY_FIELD_BYTES) }
+        return buildHistoryRows(ordered, pendingToolMarker)
+    }
+
+    private suspend fun buildHistoryRows(ordered: List<AgentMessageEntity>, pendingToolMarker: String, strictArchives: Boolean = false): List<AgentMessage> {
+        val entities = ordered.map {
+            if (strictArchives) messageArchiveStore.restoreCompactionSource(it, MAX_HISTORY_FIELD_BYTES)
+            else messageArchiveStore.restoreBounded(it, MAX_HISTORY_FIELD_BYTES)
+        }
 
         // 第一遍：求 assistant 声明的 toolCallId 与 tool 结果 toolCallId 的交集。
         val declaredIds = mutableSetOf<String>()
@@ -492,7 +572,7 @@ class MessagePersistenceUseCase @Inject constructor(
                             e.isContextSummary &&
                             !(previous is AgentMessage.UserMessage && previous.content == CONTEXT_COMPACTION_MARKER)
                         ) {
-                            result.add(AgentMessage.UserMessage(content = CONTEXT_COMPACTION_MARKER))
+                            result.add(AgentMessage.UserMessage(id = com.aharou.feature.agent.domain.model.contextSummaryMarkerId(e.id), content = CONTEXT_COMPACTION_MARKER))
                         }
                         result.add(
                             AgentMessage.AssistantMessage(

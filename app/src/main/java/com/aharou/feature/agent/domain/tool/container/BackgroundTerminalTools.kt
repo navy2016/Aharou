@@ -523,8 +523,11 @@ class TerminalSessionTool @Inject constructor(
         tab: TabInfo,
         context: com.aharou.feature.agent.domain.model.AgentContext?
     ): Boolean {
+        val execution = context?.executionBinding
+        if (execution != null && (tab.sshIdentity != execution.sshIdentity ||
+                (execution.mode == "REMOTE_SSH" && tab.executionId != execution.id))) return true
         val bound = tab.workspacePath ?: return false
-        val current = context?.projectRoot?.takeIf { it.isNotBlank() } ?: return false
+        val current = context?.executionRoot?.takeIf { it.isNotBlank() } ?: return false
         return bound != current
     }
 
@@ -540,7 +543,7 @@ class TerminalSessionTool @Inject constructor(
     ): String? {
         val tab = sessionManager.listTabs().firstOrNull { it.id == tabId } ?: return null
         if (!workspaceMismatch(tab, context)) return null
-        return "注意：标签 $tabId 绑定的工作区是 ${tab.workspacePath}，与当前会话工作区 ${context?.projectRoot} 不同；" +
+        return "注意：标签 $tabId 绑定的工作区是 ${tab.workspacePath}，与当前会话执行环境 ${context?.executionRoot} 不同；" +
             "该标签里的命令仍落在它自己那个工作区，需要在本会话工作区操作请用 start 新建标签。"
     }
 

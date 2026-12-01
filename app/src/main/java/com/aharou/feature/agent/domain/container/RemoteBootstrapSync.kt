@@ -5,6 +5,9 @@ import com.aharou.core.util.FileLogger
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * 连上 SSH 后把内置资源铺到远端：文档、内置子代理与团队定义。
@@ -13,7 +16,7 @@ import javax.inject.Singleton
  * 原先这段挂在「全局模式切到远程」的回调里，但容器改成可按工作区指定后，那个回调不一定会触发
  * （全局仍可能是本地），于是走 SSH 的工作区连上去后 `~/.aharou` 下只有 `workspaces`。
  *
- * 每个连接只铺一次（按 host:port+用户名去重）：铺资源是若干次 SFTP 上传，不能每条命令都做一遍。
+ * 每一代目标连接只铺一次：新连接重新同步，同一连接的每条命令不重复铺设。
  */
 @Singleton
 class RemoteBootstrapSync @Inject constructor(
@@ -26,55 +29,55 @@ class RemoteBootstrapSync @Inject constructor(
         const val SHARED_MAX_BYTES = 1L * 1024 * 1024
     }
 
-    /** 已铺过的目标（host:port:user）；连接换了对端会重新铺。 */
-    @Volatile
-    private var syncedKey: String? = null
+    private class SyncState { val lock = Mutex(); var completed = false }
+    private val syncs = java.util.WeakHashMap<RemoteSshConnection, SyncState>()
 
-    private val lock = Any()
+    /** 目标连接在同步全过程由调用方持有；新一代连接重新同步，不能沿用旧连接的完成标记。 */
+    suspend fun syncIfNeeded(target: RemoteSshConnection = connection) {
+        val state = synchronized(syncs) { syncs.getOrPut(target) { SyncState() } }
+        state.lock.withLock {
+            val cfg = target.config ?: return@withLock
+            val key = "${cfg.host}:${cfg.port}:${cfg.username}"
+            if (state.completed) return@withLock
+            val assets = context.assets
+            runCatching {
+                val docs = linkedMapOf<String, String>()
+                collectAssetDocs(assets, "docs", "", docs)
+                target.uploadDocs(docs)
+            }.onFailure { if (it is CancellationException) throw it; FileLogger.w(TAG, "同步内置文档到远程失败：$key", it) }
 
-    /** 连接就绪后调用；同一目标只实际铺一次。失败只记日志，不影响命令执行。 */
-    suspend fun syncIfNeeded() {
-        val cfg = connection.config ?: return
-        val key = "${cfg.host}:${cfg.port}:${cfg.username}"
-        if (syncedKey == key) return
-        val assets = context.assets
-        runCatching {
-            val docs = linkedMapOf<String, String>()
-            collectAssetDocs(assets, "docs", "", docs)
-            connection.uploadDocs(docs)
-        }.onFailure { FileLogger.w(TAG, "同步内置文档到远程失败：$key", it) }
+            runCatching {
+                target.uploadBuiltinFiles("agents", collectAssetBytes(assets, "agents"))
+                target.uploadBuiltinFiles("teams", collectAssetBytes(assets, "teams"))
+                // 技能是目录结构（<name>/SKILL.md + 附属脚本），用带相对路径的名字传，
+                // 否则远端 ~/.aharou/skills 为空，`loadSkill` 在远程工作区一个都找不到。
+                target.uploadBuiltinFiles("skills", collectAssetBytesRecursive(assets, "skills"))
+            }.onFailure { if (it is CancellationException) throw it; FileLogger.w(TAG, "释放内置子代理/团队/技能到远程失败：$key", it) }
 
-        runCatching {
-            connection.uploadBuiltinFiles("agents", collectAssetBytes(assets, "agents"))
-            connection.uploadBuiltinFiles("teams", collectAssetBytes(assets, "teams"))
-            // 技能是目录结构（<name>/SKILL.md + 附属脚本），用带相对路径的名字传，
-            // 否则远端 ~/.aharou/skills 为空，`loadSkill` 在远程工作区一个都找不到。
-            connection.uploadBuiltinFiles("skills", collectAssetBytesRecursive(assets, "skills"))
-        }.onFailure { FileLogger.w(TAG, "释放内置子代理/团队/技能到远程失败：$key", it) }
+            // 共享区：远程模式下 shell 也访问不到 `~/shared`（它在手机上）。把**小文件**推过去
+            // （信箱、待办、交接文档这些真要跨区共享的），大文件如 APK 跳过——
+            // 共享区可能有几十 MB 构建产物，全量推既慢又会吃满服务器磁盘。
+            runCatching {
+                val sharedFiles = collectSharedFiles()
+                if (sharedFiles.isNotEmpty()) target.uploadBuiltinFiles("shared", sharedFiles, rootDir = "")
+                FileLogger.i(TAG, "共享区小文件已同步 ${sharedFiles.size} 个（跳过 >1MB 的）")
+                // 推送后立即回拉：远端可能也有别人/自己新写的（信箱、待办），只推不拉会让那些内容
+                // 永远回不到手机，App 也不会投递，下次连上还会被本地旧版本盖掉。
+                sharedDir()?.let { target.pullSharedFiles(it) }
+            }.onFailure { if (it is CancellationException) throw it; FileLogger.w(TAG, "同步共享区到远程失败：$key", it) }
 
-        // 共享区：远程模式下 shell 也访问不到 `~/shared`（它在手机上）。把**小文件**推过去
-        // （信箱、待办、交接文档这些真要跨区共享的），大文件如 APK 跳过——
-        // 共享区可能有几十 MB 构建产物，全量推既慢又会吃满服务器磁盘。
-        runCatching {
-            val sharedFiles = collectSharedFiles()
-            if (sharedFiles.isNotEmpty()) connection.uploadBuiltinFiles("shared", sharedFiles, rootDir = "")
-            FileLogger.i(TAG, "共享区小文件已同步 ${sharedFiles.size} 个（跳过 >1MB 的）")
-            // 推送后立即回拉：远端可能也有别人/自己新写的（信箱、待办），只推不拉会让那些内容
-            // 永远回不到手机，App 也不会投递，下次连上还会被本地旧版本盖掉。
-            sharedDir()?.let { connection.pullSharedFiles(it) }
-        }.onFailure { FileLogger.w(TAG, "同步共享区到远程失败：$key", it) }
-
-        synchronized(lock) { syncedKey = key }
-        FileLogger.i(TAG, "远程内置资源已同步：$key")
+            state.completed = true
+            FileLogger.i(TAG, "远程内置资源已同步：$key")
+        }
     }
 
     /**
      * 只回拉共享区（不推送、不铺内置资源）。断开前调：连上时只铺一次，
      * 期间 AI 在远端写的东西靠这里带回手机。
      */
-    suspend fun pullShared() {
-        runCatching { sharedDir()?.let { connection.pullSharedFiles(it) } }
-            .onFailure { FileLogger.w(TAG, "回拉共享区失败", it) }
+    suspend fun pullShared(target: RemoteSshConnection = connection) {
+        runCatching { sharedDir()?.let { target.pullSharedFiles(it) } }
+            .onFailure { if (it is CancellationException) throw it; FileLogger.w(TAG, "回拉共享区失败", it) }
     }
 
     /** 递归收集 assets 下某目录的文本文件（相对路径 → 内容）。 */

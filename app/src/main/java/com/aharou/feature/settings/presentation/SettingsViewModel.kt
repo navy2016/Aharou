@@ -651,6 +651,9 @@ class SettingsViewModel @Inject constructor(
     private val _streamIdleTimeoutSec = MutableStateFlow(120)
     val streamIdleTimeoutSec: StateFlow<Int> = _streamIdleTimeoutSec.asStateFlow()
 
+    private val _compactionTimeoutSec = MutableStateFlow(120)
+    val compactionTimeoutSec: StateFlow<Int> = _compactionTimeoutSec.asStateFlow()
+
     private val _maxNetworkRetries = MutableStateFlow(6)
     val maxNetworkRetries: StateFlow<Int> = _maxNetworkRetries.asStateFlow()
 
@@ -990,6 +993,12 @@ class SettingsViewModel @Inject constructor(
             launch {
                 generalSettingsRepository.streamIdleTimeoutSecFlow.collectLatest {
                     _streamIdleTimeoutSec.value = it
+                }
+            }
+
+            launch {
+                generalSettingsRepository.compactionTimeoutSecFlow.collectLatest {
+                    _compactionTimeoutSec.value = it
                 }
             }
 
@@ -1802,6 +1811,10 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             generalSettingsRepository.setStreamIdleTimeoutSec(sec)
         }
+    }
+
+    fun setCompactionTimeoutSec(sec: Int) {
+        viewModelScope.launch { generalSettingsRepository.setCompactionTimeoutSec(sec) }
     }
 
     /** 网络请求最大重试次数；0 表示不重试。 */

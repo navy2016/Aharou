@@ -665,8 +665,10 @@ class SystemPromptProvider @Inject constructor(
         PromptFragmentResolver.numberedFragments(customDir).toMap()
     }
 
-    fun findAgentDefinitionIncludingDisabled(name: String): AgentDefinition? =
-        agentDefinitionRepository.findIncludingDisabled(name)
+    fun findAgentDefinitionIncludingDisabled(name: String, execution: com.aharou.feature.agent.domain.execution.ExecutionBinding?): AgentDefinition? =
+        if (execution == null) agentDefinitionRepository.findIncludingDisabled(name) else
+            agentDefinitionRepository.listForExecution(execution, includeDisabled = true)
+                .firstOrNull { it.definition.name.equals(name, ignoreCase = true) }?.definition
 
     fun build(agentContext: AgentContext, consumeInbox: Boolean = true): String {
         agentContext.agentDefinition?.let { return buildForSubAgent(it, agentContext) }

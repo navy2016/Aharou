@@ -61,6 +61,10 @@ data class SubAgentEvent(
     val runId: String? = null,
 )
 
+class PipelineRun internal constructor(val ownerId: String, val parentSessionId: String)
+class PipelineLayerReservation internal constructor(val pipeline: PipelineRun)
+class ExecutionUse internal constructor(val sessionId: String, val executionId: String)
+
 /**
  * 子代理事件总线：TaskTool 发出 SPAWNED 占位，Runner 真正开始后提交 RUN_STARTED，
  * 本轮结束时由统一生命周期提交 COMPLETED/FAILED，
@@ -99,7 +103,7 @@ class SubAgentEventBus @Inject constructor(
      * 活跃集合的读-改-写锁：[emit] 与 [release] 都可能被不同协程同时调用，
      * 各自直接改 `_activeSubSessionIds.value` 会互相覆盖（丢一次移除 → 名额永久泄漏）。
      */
-    private val activeLock = Any()
+    private val activeLock = writeLease.coordinationLock
 
     /** 运行中的子代理数量。 */
     val activeCount: Int get() = _activeSubSessionIds.value.size
@@ -110,7 +114,97 @@ class SubAgentEventBus @Inject constructor(
     val enabled: Boolean get() = maxRunning > 0
 
     /** 是否已达并发上限。 */
-    val isFull: Boolean get() = activeCount >= maxRunning
+    val isFull: Boolean get() = synchronized(activeLock) { occupiedCount() >= maxRunning }
+
+    private val pipelines = mutableMapOf<String, PipelineRun>()
+    private val pipelineLayers = mutableMapOf<PipelineLayerReservation, Int>()
+    private val validatingSessions = mutableMapOf<String, Any>()
+    private val validatingExecutions = mutableMapOf<String, Any>()
+    private val executionUses = mutableSetOf<ExecutionUse>()
+
+    fun acquireExecutionUse(sessionId: String, executionId: String): ExecutionUse = synchronized(activeLock) {
+        if (executionId in validatingExecutions || sessionId in validatingSessions || sessionId in deletedSessions)
+            throw SubAgentRunRejectedException("Execution is being validated or its session was deleted", "EXECUTION_BUSY")
+        ExecutionUse(sessionId, executionId).also { executionUses.add(it) }
+    }
+
+    fun releaseExecutionUse(use: ExecutionUse) = synchronized(activeLock) { executionUses.remove(use); Unit }
+
+    fun executionInUse(executionId: String): Boolean = synchronized(activeLock) {
+        executionUses.any { it.executionId == executionId }
+    }
+
+    suspend fun <T> withExecutionValidation(ownerId: String, executionId: String, references: List<String>, block: suspend () -> T): T {
+        val ids = references.toSet() + ownerId
+        val token = Any()
+        synchronized(activeLock) {
+            if (executionId in validatingExecutions || executionUses.any { it.executionId == executionId } ||
+                ids.any { it in validatingSessions || it in _activeSubSessionIds.value || it in pipelines } ||
+                reservations.values.any { it.parentSessionId in ids } || pipelines.values.any { it.parentSessionId in ids })
+                throw SubAgentRunRejectedException("Execution is still preparing or running", "EXECUTION_BUSY")
+            ids.forEach { validatingSessions[it] = token }
+            validatingExecutions[executionId] = token
+        }
+        // Database and Git validation run outside the coordination lock; new runs cannot enter these bindings meanwhile.
+        return try { block() } finally {
+            synchronized(activeLock) {
+                ids.forEach { if (validatingSessions[it] === token) validatingSessions.remove(it) }
+                if (validatingExecutions[executionId] === token) validatingExecutions.remove(executionId)
+            }
+        }
+    }
+
+    private fun occupiedCount(): Int = activeCount + pipelineLayers.values.sum()
+
+    fun openPipeline(parentId: String): PipelineRun = synchronized(activeLock) {
+        if (!enabled) throw SubAgentRunRejectedException(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
+        if (parentId in deletedSessions) throw SubAgentRunRejectedException("Pipeline parent was deleted", "SESSION_NOT_FOUND")
+        if (parentId in validatingSessions) throw SubAgentRunRejectedException("Execution is being validated", "EXECUTION_BUSY")
+        PipelineRun("pipeline:${UUID.randomUUID()}", parentId).also { pipelines[it.ownerId] = it }
+    }
+
+    fun pipelineActive(ownerId: String): Boolean = synchronized(activeLock) { ownerId in pipelines }
+
+    fun reservePipelineLayer(run: PipelineRun, count: Int): PipelineLayerReservation = synchronized(activeLock) {
+        require(count > 0)
+        requirePipeline(run)
+        if (occupiedCount() + count > maxRunning)
+            throw SubAgentRunRejectedException("Insufficient capacity for the pipeline layer", "MAX_SUBAGENTS_REACHED")
+        PipelineLayerReservation(run).also { pipelineLayers[it] = count; _lifecycleChanges.value++ }
+    }
+
+    private fun requirePipeline(run: PipelineRun) {
+        if (!enabled) throw SubAgentRunRejectedException(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
+        if (pipelines[run.ownerId] !== run || run.parentSessionId in deletedSessions)
+            throw SubAgentRunRejectedException("Pipeline preparation was cancelled", "SPAWN_CANCELLED")
+    }
+
+    fun transferPipelineSlot(layer: PipelineLayerReservation, sessionId: String, detail: String): SubAgentRun = synchronized(activeLock) {
+        requirePipeline(layer.pipeline)
+        val remaining = pipelineLayers[layer] ?: 0
+        if (remaining <= 0 || occupiedCount() > maxRunning || sessionId in _activeSubSessionIds.value || sessionId in deletedSessions)
+            throw SubAgentRunRejectedException("Pipeline reservation is no longer available", "SPAWN_CANCELLED")
+        // Capacity changes owner under the same lock; no release/reacquire window or double charge.
+        if (remaining == 1) pipelineLayers.remove(layer) else pipelineLayers[layer] = remaining - 1
+        registerReservation(sessionId, layer.pipeline.parentSessionId, detail)
+    }
+
+    fun releasePipelineLayer(layer: PipelineLayerReservation) = synchronized(activeLock) {
+        if (pipelineLayers.remove(layer) != null) _lifecycleChanges.value++
+    }
+
+    fun closePipeline(run: PipelineRun) = synchronized(activeLock) {
+        if (pipelines[run.ownerId] === run) {
+            pipelines.remove(run.ownerId)
+            pipelineLayers.keys.removeAll { it.pipeline === run }
+            _lifecycleChanges.value++
+        }
+    }
+
+    fun forgetParent(parentId: String) = synchronized(activeLock) {
+        deletedSessions.add(parentId)
+        pipelines.values.filter { it.parentSessionId == parentId }.toList().forEach(::closePipeline)
+    }
 
     /**
      * 直接把某个子代理移出活跃集合，不广播事件；返回它此前是否处于活跃状态。
@@ -162,12 +256,15 @@ class SubAgentEventBus @Inject constructor(
 
     fun beginRun(subSessionId: String, parentSessionId: String, version: Long, expectedRunId: String? = null): SubAgentRun? = synchronized(activeLock) {
         if (expectedRunId != null && reservations[subSessionId]?.runId != expectedRunId) return@synchronized null
-        if (subSessionId in deletedSessions || runs.containsKey(subSessionId)) return@synchronized null
+        if (subSessionId in deletedSessions || parentSessionId in deletedSessions || runs.containsKey(subSessionId)) return@synchronized null
         if (!enabled) throw SubAgentRunRejectedException(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
+        if (subSessionId in validatingSessions) throw SubAgentRunRejectedException("Execution is being validated", "EXECUTION_BUSY")
         if (subSessionId !in _activeSubSessionIds.value && isFull) throw SubAgentRunRejectedException(
             "子代理已达上限（最多 $maxRunning 个同时运行），请先等待其中某个完成或用 stop 停止后再创建",
             "MAX_SUBAGENTS_REACHED",
         )
+        if (writeLease.isUpdating(subSessionId)) throw SubAgentRunRejectedException(
+            "Write scope update is still in progress", "WRITE_SCOPE_UPDATING")
         val paths = writeLease.pathsFor(subSessionId)
         val conflict = paths?.let { writeLease.conflictFor(subSessionId, it, _activeSubSessionIds.value) }
         if (conflict != null) throw SubAgentRunRejectedException(
@@ -218,7 +315,8 @@ class SubAgentEventBus @Inject constructor(
         reservations.remove(event.subSessionId)
         _activeSubSessionIds.value = _activeSubSessionIds.value - event.subSessionId
         if (event.type == SubAgentEventType.DELETED) {
-            deletedSessions.add(event.subSessionId)
+            writeLease.release(event.subSessionId)
+            forgetParent(event.subSessionId)
             terminalCache.remove(event.subSessionId)
             instructions.remove(event.subSessionId)
             parentOfSub.remove(event.subSessionId)
@@ -230,20 +328,38 @@ class SubAgentEventBus @Inject constructor(
     }
 
     fun reserveSpawn(sessionId: String, parentSessionId: String, detail: String): SubAgentRun = synchronized(activeLock) {
+        if (sessionId in validatingSessions || parentSessionId in validatingSessions)
+            throw SubAgentRunRejectedException("Execution is being validated", "EXECUTION_BUSY")
         if (!enabled) throw SubAgentRunRejectedException(SUBAGENTS_DISABLED_MESSAGE, SUBAGENTS_DISABLED_CODE)
-        if (isFull || sessionId in _activeSubSessionIds.value || sessionId in deletedSessions)
+        if (isFull || sessionId in _activeSubSessionIds.value || sessionId in deletedSessions || parentSessionId in deletedSessions)
             throw SubAgentRunRejectedException("Subagent concurrency limit reached", "MAX_SUBAGENTS_REACHED")
+        registerReservation(sessionId, parentSessionId, detail)
+    }
+
+    private fun registerReservation(sessionId: String, parentSessionId: String, detail: String): SubAgentRun {
         val reservation = SubAgentRun(sessionId, parentSessionId, UUID.randomUUID().toString(), 0)
         reservations[sessionId] = reservation
         parentOfSub[sessionId] = parentSessionId
         instructions[sessionId] = detail
         _activeSubSessionIds.value = _activeSubSessionIds.value + sessionId
         _lifecycleChanges.value++
-        reservation
+        return reservation
     }
 
+    fun claimReserved(run: SubAgentRun, paths: Set<String>?, keys: Set<String>?): String? = synchronized(activeLock) {
+        if (reservations[run.sessionId] != run || run.parentSessionId in deletedSessions || !enabled || occupiedCount() > maxRunning)
+            throw SubAgentRunRejectedException("Subagent preparation was cancelled", "SPAWN_CANCELLED")
+        if (paths == null) null else writeLease.claim(run.sessionId, paths, keys, _activeSubSessionIds.value)
+    }
+
+    suspend fun grantWritePaths(sessionId: String, paths: Set<String>, keys: Set<String>,
+        persist: suspend (Set<String>) -> Unit): String? = writeLease.grantIfAvailable(sessionId, paths, keys, {
+        check(sessionId !in deletedSessions) { "Subagent session was deleted" }
+        _activeSubSessionIds.value
+    }, persist)
+
     fun publishSpawn(run: SubAgentRun, detail: String): Boolean = synchronized(activeLock) {
-        if (reservations[run.sessionId] != run || !enabled || activeCount > maxRunning) return@synchronized false
+        if (reservations[run.sessionId] != run || run.parentSessionId in deletedSessions || !enabled || occupiedCount() > maxRunning) return@synchronized false
         instructions[run.sessionId] = detail
         if (_events.subscriptionCount.value == 0) return@synchronized false
         _events.tryEmit(SubAgentEvent(run.sessionId, run.parentSessionId, SubAgentEventType.SPAWNED, detail, runId = run.runId))

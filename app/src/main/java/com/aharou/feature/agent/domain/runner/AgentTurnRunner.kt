@@ -31,6 +31,7 @@ import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.presentation.COMPACTION_FAILURE_TOOL_NAME
 import com.aharou.feature.agent.presentation.SAMPLING_LOOP_TOOL_NAME
 import com.aharou.feature.agent.presentation.MessageRole
+import com.aharou.feature.agent.presentation.displayReason
 import com.aharou.feature.agent.presentation.hasVisibleContent
 import com.aharou.feature.settings.data.repository.DefaultModelSettingsRepository
 import com.aharou.feature.settings.data.repository.ModelReasoningEffortRepository
@@ -245,7 +246,10 @@ class AgentTurnRunner @Inject constructor(
         }
         var terminalType = SubAgentEventType.FAILED
         var terminalError: String? = null
+        var executionUse: com.aharou.feature.agent.domain.subagent.ExecutionUse? = null
         try {
+        // Root chats forked from a worktree also hold it in use, without consuming a subagent slot.
+        executionUse = execution?.let { subAgentEventBus.acquireExecutionUse(sessionId, it.id) }
 
         // 兼容历史会话：尚未绑定 provider/model 的会话，发消息时固化下来，
         // 免得之后默认模型变动把已有会话带偏。
@@ -272,6 +276,7 @@ class AgentTurnRunner @Inject constructor(
             messagePersistenceUseCase.invalidateHistory(sessionId)
         }
         // 必须在插入本次用户消息之前取历史：workflow 会自己把 userRequest 加进去，避免重复。
+        val historyMutation = messagePersistenceUseCase.mutationVersion(sessionId)
         val history = messagePersistenceUseCase.buildHistory(sessionId, SessionUseCase.PENDING_TOOL_MARKER)
             .filterNot { it is com.aharou.feature.agent.domain.model.AgentMessage.UserMessage && it.id == turn.existingUserMessageId }
         val isFirst = history.isEmpty()
@@ -367,6 +372,7 @@ class AgentTurnRunner @Inject constructor(
             workspaceSwitchedFrom = switchedFrom,
             selectedWorkspace = selectedWorkspace,
             executionBinding = execution,
+            historyMutation = historyMutation,
             // 模型身份：会话上就存着 provider / model，顺手带进上下文，供系统提示词注入。
             modelIdentity = sessionEntity?.model?.takeIf { it.isNotBlank() }
                 ?.let { ModelIdentity(modelId = it, providerId = sessionEntity.providerId) },
@@ -394,15 +400,24 @@ class AgentTurnRunner @Inject constructor(
             tools = tools,
             trigger = turn.trigger,
         ).collect { event ->
+            if (messagePersistenceUseCase.mutationVersion(sessionId) != historyMutation) {
+                when (event) {
+                    is AgentEvent.AssistantText -> { event.persisted?.complete(Unit); return@collect }
+                    is AgentEvent.ToolCallStarted -> return@collect
+                    is AgentEvent.ToolCallFinished -> { event.persisted?.complete(Unit); return@collect }
+                    else -> Unit
+                }
+            }
             // 先转发、后落库：调用方先清流式气泡，落库消息才不会与它同屏并存。
             emit(event)
+            withContext(com.aharou.feature.agent.domain.session.HistoryMutationContext(sessionId, historyMutation)) {
             when (event) {
                 is AgentEvent.CompactionFailed -> {
                     // 落库为无配对的 TOOL 消息：界面渲染失败卡片，buildHistory 回放时自动丢弃
                     messagePersistenceUseCase.persist(
                         sessionId,
                         MessageRole.TOOL,
-                        event.reason,
+                        event.displayReason(context),
                         toolName = COMPACTION_FAILURE_TOOL_NAME,
                         isError = true,
                     )
@@ -495,9 +510,13 @@ class AgentTurnRunner @Inject constructor(
 
                 else -> Unit
             }
+            }
         }
 
         sessionUseCase.touch(sessionId, messagePersistenceUseCase.nextTimestamp())
+        } catch (rejected: SubAgentRunRejectedException) {
+            terminalError = rejected.message
+            emit(AgentEvent.Failed(rejected.message.orEmpty(), rejected.reasonCode))
         } catch (cancelled: CancellationException) {
             terminalType = SubAgentEventType.STOPPED
             throw cancelled
@@ -506,13 +525,15 @@ class AgentTurnRunner @Inject constructor(
             terminalError = error.message
             throw error
         } finally {
-            if (run != null) withContext(NonCancellable) {
-                try {
-                    emitSubAgentFinished(run, terminalType, terminalError)
-                } finally {
-                    subAgentEventBus.releaseRun(run)
+            try {
+                if (run != null) withContext(NonCancellable) {
+                    try {
+                        emitSubAgentFinished(run, terminalType, terminalError)
+                    } finally {
+                        subAgentEventBus.releaseRun(run)
+                    }
                 }
-            }
+            } finally { executionUse?.let(subAgentEventBus::releaseExecutionUse) }
         }
     }
 

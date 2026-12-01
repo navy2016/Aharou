@@ -53,7 +53,7 @@ class DelegatingFileAccessTest {
 
     @Test fun localBindingDoesNotRequireSshConfiguration() {
         val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk())
-        val remoteWithoutConfiguration = RemoteSftpFileAccess(connection, mockk<WorkspaceRepository>())
+        val remoteWithoutConfiguration = RemoteSftpFileAccess(connection, mockk<WorkspaceRepository>(), mockk())
         val boundLocal = mockk<FileAccessProvider>()
         every { local.forWorkspace("/local/a") } returns boundLocal
         every { boundLocal.readFile("~/workspace/file") } returns "local only"

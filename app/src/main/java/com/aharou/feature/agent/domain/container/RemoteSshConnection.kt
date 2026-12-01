@@ -35,10 +35,11 @@ import javax.inject.Singleton
 private const val TAG = "RemoteSshConnection"
 
 /**
- * 共享的 SSH 连接管理器：持有两条独立的 sshj [SSHClient]——exec 通道供 [RemoteSshEngine] 执行命令，
+ * 一个目标的 SSH 连接：持有两条独立的 sshj [SSHClient]——exec 通道供 [RemoteSshEngine] 执行命令，
  * SFTP 通道供 [RemoteSftpFileAccess] 读写文件。两者隔离，SFTP 的 Buffer 溢出不会拖垮命令通道。
  *
- * 连接配置（host/port/username/auth）由调用方在 [connect] 时传入。连接断开后下次 [connect]
+ * 注入单例用于界面所选目标；[ExecutionSshConnections] 创建独立实例供任务持有。
+ * 连接配置由调用方在 [connect] 时传入。连接断开后下次 [connect]
  * 重新建立；SFTP 通道按需惰性建立（见 [sftp]）。exec 侧操作串行化（[mutex]），SFTP 侧由
  * [RemoteSftpFileAccess] 串行化（sshj 的 SFTPClient 非线程安全）。
  */
@@ -47,8 +48,14 @@ class RemoteSshConnection @Inject constructor(
     private val hostKeyStore: SshHostKeyStore,
     private val hostKeyVerifier: SshHostKeyVerifier,
     private val privateKeyStore: SshPrivateKeyStore,
-    private val containerInstaller: ContainerInstaller
+    private val containerInstaller: ContainerInstaller,
+    private val authCooldown: SshAuthCooldown = SshAuthCooldown()
 ) {
+
+    internal val credentialRevision: Long get() = config?.let(authCooldown::credentialRevision) ?: 0L
+
+    internal fun newTargetConnection(): RemoteSshConnection =
+        RemoteSshConnection(hostKeyStore, hostKeyVerifier, privateKeyStore, containerInstaller, authCooldown)
 
     @Volatile
     private var sshClient: SSHClient? = null
@@ -65,6 +72,7 @@ class RemoteSshConnection @Inject constructor(
     private var sftpClient: SFTPClient? = null
 
     private val mutex = Mutex()
+    private val transportStateLock = Any()
     private val sftpLock = Mutex()
     private val sftpOperationMutex = Mutex()
 
@@ -79,12 +87,6 @@ class RemoteSshConnection @Inject constructor(
         block()
     }
 
-    /**
-     * 凭据同步互斥：切「自动注入」开关与增删凭据分别在独立协程里跑，注入与撤销并发时会一边写
-     * gitconfig/includeIf、一边 rm 掉同目录文件，留下半截配置（注入静默失效，或 git 读到坏段）。
-     */
-    private val credentialSyncMutex = Mutex()
-
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     /** 连接状态流，供 UI 显示指示器、工作区初始化等待连接就绪。 */
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -97,16 +99,6 @@ class RemoteSshConnection @Inject constructor(
     /** 认证失败标记：看到它就不做快速重连，否则反复重试会触发服务器防爆破（实测被封 IP）。 */
     @Volatile
     private var isAuthFailure = false
-
-    /**
-     * 上一次认证失败的时间与当时的配置。冷却检查放在 [connect] 而不是只放 supervisor，
-     * 是因为工具调用、文件访问、MCP 重建这些入口各自直接连，绕开 supervisor 的退避后
-     * 实测能在两分钟内撞十几次认证（触发云厂商爆破告警）。
-     */
-    @Volatile
-    private var authFailureAt = 0L
-    @Volatile
-    private var authFailureConfig: RemoteConnectionConfig? = null
 
     private companion object {
         /** 认证失败后的重试间隔：5 分钟，足够避开大多数 fail2ban 窗口。 */
@@ -134,24 +126,6 @@ class RemoteSshConnection @Inject constructor(
     internal var fileAccessSnapshot: SftpConnectionSnapshot? = null
         private set
 
-    /** 是否认证类失败（密码错、账号被拒、密钥不被接受）：重试再快也没用，只会撞防爆破。 */
-    private fun isAuthError(e: Throwable): Boolean {
-        // 冷却期内的拦截异常不是新的一次认证失败，否则每拦一次都会把冷却起点往后推。
-        if (e is AuthCooldownException) return false
-        return friendlySshError(e).contains("认证", ignoreCase = true) ||
-            e.message?.contains("auth", ignoreCase = true) == true
-    }
-
-    /** 冷却期内拦截 connect 时抛出；不参与「认证失败」判定，也不刷新冷却起点。 */
-    private class AuthCooldownException(message: String) : IllegalStateException(message)
-
-    /** 剩余冷却时长（毫秒）；配置变了（改密码、换主机）说明用户已修正，冷却作废。 */
-    private fun remainingAuthCooldownMs(cfg: RemoteConnectionConfig): Long {
-        val at = authFailureAt
-        if (at == 0L || authFailureConfig != cfg) return 0
-        return (AUTH_FAILURE_BACKOFF_MS - (System.currentTimeMillis() - at)).coerceAtLeast(0)
-    }
-
     suspend fun connect(config: RemoteConnectionConfig) = mutex.withLock {
         sftpOperationMutex.withLock { connectInternal(config) }
     }
@@ -168,13 +142,6 @@ class RemoteSshConnection @Inject constructor(
                 throw IllegalStateException("SSH 连接失败：未填写私钥路径（凭据为空）")
             }
         }
-        // 配置没变时，冷却期内不发起真实连接。所有入口最终都走这里，退避才真的拦得住。
-        val cooldownLeftMs = remainingAuthCooldownMs(config)
-        if (cooldownLeftMs > 0) {
-            throw AuthCooldownException(
-                "SSH 认证失败：距上次失败不足 5 分钟，已暂停连接（还需 ${(cooldownLeftMs + 59_999) / 60_000} 分钟）"
-            )
-        }
         if (isConnected() && this.config == config) return
         disconnectInternal()
         this.config = config
@@ -184,34 +151,34 @@ class RemoteSshConnection @Inject constructor(
         try {
             withContext(Dispatchers.IO) {
                 val client = newSshClient(config)
-                sshClient = client
+                synchronized(transportStateLock) { sshClient = client }
                 // 查远程真实 home（root 是 /root，普通用户是 /home/xxx），供文件工具展开 ~
                 runCatching {
-                    val s = client.startSession()
-                    val cmd = s.exec("echo \$HOME")
-                    remoteHome = java.io.BufferedReader(java.io.InputStreamReader(cmd.inputStream))
-                        .readText().trim().ifEmpty { null }
-                    s.close()
+                    client.startSession().use { session ->
+                        session.exec("echo \$HOME").use { cmd ->
+                            remoteHome = cmd.inputStream.bufferedReader().readText().trim().ifEmpty { null }
+                        }
+                    }
                 }
                 fileAccessSnapshot = SftpConnectionSnapshot(config, remoteHome)
                 // 注册 transport 断开监听：连接断开时即时推状态，不等 supervisor 轮询
                 client.transport.setDisconnectListener { reason, info ->
                     FileLogger.w(TAG, "SSH 连接断开: $reason, $info")
-                    _connectionState.value = ConnectionState.DISCONNECTED
+                    // A retired transport may report its disconnect after a replacement is already connected.
+                    synchronized(transportStateLock) {
+                        if (sshClient === client) _connectionState.value = ConnectionState.DISCONNECTED
+                    }
                 }
                 FileLogger.i(TAG, "SSH 已连接 ${config.host}:${config.port} as ${config.username}")
             }
-            _connectionState.value = ConnectionState.CONNECTED
-            authFailureAt = 0L
-            authFailureConfig = null
+            synchronized(transportStateLock) {
+                _connectionState.value = if (isConnected()) ConnectionState.CONNECTED else ConnectionState.DISCONNECTED
+            }
             isAuthFailure = false
         } catch (e: Exception) {
+            disconnectInternal()
             _connectionState.value = ConnectionState.FAILED
-            if (isAuthError(e)) {
-                authFailureAt = System.currentTimeMillis()
-                authFailureConfig = config
-                isAuthFailure = true
-            }
+            isAuthFailure = isSshAuthFailure(e)
             throw e
         }
     }
@@ -248,8 +215,8 @@ class RemoteSshConnection @Inject constructor(
 
     private fun disconnectInternal() {
         closeSftpInternal()
-        runCatching { sshClient?.disconnect() }
-        sshClient = null
+        val previous = synchronized(transportStateLock) { sshClient.also { sshClient = null } }
+        runCatching { previous?.disconnect() }
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
@@ -273,27 +240,28 @@ class RemoteSshConnection @Inject constructor(
      * 两者均取 15s，与同项目 SftpSyncClient/FtpSyncClient 的取值一致。sshj 的 Reader 捕获
      * SocketTimeoutException 后仅重试、不清连接，故 15s 读超时不会误断空闲但健康的连接。
      */
-    private fun newSshClient(config: RemoteConnectionConfig): SSHClient = SSHClient(
-        DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE }
-    ).apply {
-        addHostKeyVerifier(hostKeyVerifier)
-        connectTimeout = 15_000
-        timeout = 15_000
-        connect(config.host, config.port)
-        when (val auth = config.auth) {
-            is RemoteAuth.Password -> authPassword(config.username, auth.password)
-            is RemoteAuth.PrivateKey -> {
-                val pem = privateKeyStore.readPem(auth.privateKeyPath)
-                val passwordFinder = auth.passphrase?.let { PasswordUtils.createOneOff(it.toCharArray()) }
-                authPublickey(config.username, loadKeys(pem, null, passwordFinder))
+    private suspend fun newSshClient(config: RemoteConnectionConfig): SSHClient = authCooldown.authenticate(config) {
+        val client = SSHClient(DefaultConfig().apply { keepAliveProvider = KeepAliveProvider.KEEP_ALIVE })
+        try {
+            client.apply {
+                addHostKeyVerifier(hostKeyVerifier)
+                connectTimeout = 15_000
+                timeout = 15_000
+                connect(config.host, config.port)
+                when (val auth = config.auth) {
+                    is RemoteAuth.Password -> authPassword(config.username, auth.password)
+                    is RemoteAuth.PrivateKey -> {
+                        val pem = privateKeyStore.readPem(auth.privateKeyPath)
+                        val passwordFinder = auth.passphrase?.let { PasswordUtils.createOneOff(it.toCharArray()) }
+                        authPublickey(config.username, loadKeys(pem, null, passwordFinder))
+                    }
+                }
+                // KEEP_ALIVE requires a response and detects dead transports as well as keeping them alive.
+                runCatching { connection.keepAlive?.let { it.setKeepAliveInterval(30); it.start() } }
             }
-        }
-        // 启用 SSH 保活（KEEP_ALIVE：要求服务器回应 keepalive，同时兼作失联检测）
-        runCatching {
-            connection.keepAlive?.let {
-                it.setKeepAliveInterval(30)
-                it.start()
-            }
+        } catch (error: Throwable) {
+            runCatching { client.disconnect() }
+            throw error
         }
     }
 
@@ -314,7 +282,10 @@ class RemoteSshConnection @Inject constructor(
     fun startExecSession(command: String): Session.Command {
         val client = sshClient ?: throw IllegalStateException("SSH 未连接")
         val session = client.startSession()
-        val cmd = session.exec(command)
+        val cmd = try { session.exec(command) } catch (error: Throwable) {
+            runCatching { session.close() }
+            throw error
+        }
         // 立即给远端进程的 stdin 送 EOF：所有调用方只读输出。不关的话，远端按「stdin 是否可读」
         // 决定行为的程序（无路径参数的 rg 等）会把 channel 当待读输入，一直等到命令超时。
         runCatching { cmd.outputStream.close() }
@@ -327,7 +298,11 @@ class RemoteSshConnection @Inject constructor(
      */
     fun startExecSessionWithStdin(command: String): Session.Command {
         val client = sshClient ?: throw IllegalStateException("SSH 未连接")
-        return client.startSession().exec(command)
+        val session = client.startSession()
+        return try { session.exec(command) } catch (error: Throwable) {
+            runCatching { session.close() }
+            throw error
+        }
     }
 
     /**
@@ -339,7 +314,10 @@ class RemoteSshConnection @Inject constructor(
     fun startProcess(commandLine: String): SshCommandProcess {
         val client = sshClient ?: throw IllegalStateException("SSH 未连接")
         val session = client.startSession()
-        val command = session.exec(commandLine)
+        val command = try { session.exec(commandLine) } catch (error: Throwable) {
+            runCatching { session.close() }
+            throw error
+        }
         return SshCommandProcess(session, command, commandLine.take(80))
     }
 
@@ -424,7 +402,7 @@ class RemoteSshConnection @Inject constructor(
                     }
                     if (pulled > 0) FileLogger.i(TAG, "已从远端回拉 $pulled 个共享区文件")
                 }
-            }.onFailure { FileLogger.w(TAG, "回拉远端共享区失败", it) }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; FileLogger.w(TAG, "回拉远端共享区失败", it) }
         }
     }
 
@@ -434,11 +412,16 @@ class RemoteSshConnection @Inject constructor(
             ?.takeIf { sftpSshClient?.isConnected == true && sftpSshClient?.isAuthenticated == true }
             ?.let { return@withLock it }
         closeSftpInternal()
-        val client = withContext(Dispatchers.IO) { newSshClient(cfg) }
-        sftpSshClient = client
-        val sftp = withContext(Dispatchers.IO) { client.newSFTPClient() }
-        sftpClient = sftp
-        sftp
+        try {
+            withContext(Dispatchers.IO) {
+                val client = newSshClient(cfg)
+                sftpSshClient = client
+                client.newSFTPClient().also { sftpClient = it }
+            }
+        } catch (error: Throwable) {
+            closeSftpInternal()
+            throw error
+        }
     }
 
     /** 丢弃当前 SFTP 通道（通道异常后调用），下次 [sftp] 会重建。 */
@@ -469,12 +452,7 @@ class RemoteSshConnection @Inject constructor(
         } catch (e: Exception) {
             FileLogger.w(TAG, "SSH 重连失败（前台触发）", e)
             // 认证类失败单独记：反复重试会触发服务器防爆破，比「连不上」严重得多。
-            isAuthFailure = isAuthError(e)
-            if (isAuthFailure) {
-                // 与 connect() 共用同一份冷却时间戳，避免各入口各记一套。
-                authFailureAt = System.currentTimeMillis()
-                authFailureConfig = cfg
-            }
+            isAuthFailure = isSshAuthFailure(e)
             _connectionState.value = ConnectionState.FAILED
             false
         }
@@ -483,9 +461,8 @@ class RemoteSshConnection @Inject constructor(
     /**
      * 按执行模式驱动连接监督：远程模式下定期探活、断线自动重连；切回本地则停监督并断开连接。
      *
-     * 由连接管理器自己盯执行模式，是因为「SSH 只在远程模式下有存在意义」是连接的固有约束：
-     * 交给调用方每次记得停，漏一处就会在本地模式下继续探活重连、远程终端的 shell 会话也一直
-     * 挂在服务器上。[config] 故意保留：它还被路径解析、项目级配置目录的哈希等读，
+     * 这里监督界面选中的连接；执行连接由连接池按持有期管理，不注册此监听。
+     * 切回本地后所选连接不再自动重连。[config] 故意保留：它还被路径解析、项目级配置目录的哈希等读，
      * 清掉会让切回远程的瞬间算出一套不同的路径。
      *
      * 幂等：重复调用不会起多个模式监听；仅需在 App 启动时调用一次。
@@ -612,7 +589,7 @@ class RemoteSshConnection @Inject constructor(
                     writeRemoteFile(client, "$destDir/$name", content)
                 }
                 FileLogger.i(TAG, "已同步 ${docs.size} 个文档到远程 $destDir")
-            }.onFailure { FileLogger.w(TAG, "同步文档到远程失败", it) }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; FileLogger.w(TAG, "同步文档到远程失败", it) }
         }
     }
 
@@ -657,7 +634,7 @@ class RemoteSshConnection @Inject constructor(
                     session.close()
                 }
                 FileLogger.i(TAG, "已释放 ${files.size} 个内置文件到远程 $destDir")
-            }.onFailure { FileLogger.w(TAG, "释放内置文件到远程失败: $destSubdir", it) }
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; FileLogger.w(TAG, "释放内置文件到远程失败: $destSubdir", it) }
         }
     }
 
@@ -673,19 +650,19 @@ class RemoteSshConnection @Inject constructor(
      * @param credentials 要注入的凭据列表（每 host 一条）。
      * @param workspaceRoot 远程工作区根路径（AI 的 ~/workspace 映射目录），限定注入范围。
      */
-    suspend fun uploadGitCredentialConfig(credentials: List<GitCredential>, workspaceRoot: String) {
-        val client = sshClient ?: return
-        val home = remoteHome ?: return
+    suspend fun uploadGitCredentialConfig(credentials: List<GitCredential>, workspaceRoot: String, shouldApply: () -> Boolean): Long? {
+        val cfg = config ?: return null
+        val client = sshClient ?: return null
+        val home = remoteHome ?: return null
         val aharouDir = home.trimEnd('/') + "/.aharou"
         // 注入范围用「远程工作区父目录」而不是单个工作区：includeIf 只认一个目录时，
         // 切到新工作区就不命中了，漏重新上传一次就 push 认证失败。父目录下都是用户自己的
         // 工作区仓库，放宽到这一层不会把凭据递给无关仓库。
-        val wsRoot = config?.remoteWorkspacePath?.trimEnd('/')
-            ?.takeIf { it.isNotBlank() }
-            ?: workspaceRoot.trimEnd('/').ifEmpty { return }
-        // 与 removeGitCredentialConfig 共用同一把锁：并发时一边写 includeIf 配置、一边删文件，
-        // 会留下半截配置。两个方法互不调用，锁内也不再取别的锁，不存在重入/交叉等待。
-        credentialSyncMutex.withLock {
+        val wsRoot = cfg.remoteWorkspacePath.trimEnd('/').takeIf { it.isNotBlank() }
+            ?: workspaceRoot.trimEnd('/').ifEmpty { return null }
+        // The selected and execution connections can target the same home; serialize their credential writes together.
+        return authCooldown.withCredentialSync(cfg) {
+            if (!shouldApply()) return@withCredentialSync null
             withContext(Dispatchers.IO) {
                 runCatching {
                     val mkdirSession = client.startSession()
@@ -722,8 +699,10 @@ class RemoteSshConnection @Inject constructor(
                         append("    helper = !AICODE_CRED_NO_PROMPT=1 AICODE_DIR=$aharouDir $aharouDir/git-credential-aicode\n")
                     }
                     writeRemoteFile(client, "$aharouDir/gitconfig.credential", credentialConfig)
+                    authCooldown.credentialsChanged(cfg)
                     FileLogger.i(TAG, "已注入 git 凭据到远程 $aharouDir（限定 $wsRoot/）")
-                }.onFailure { FileLogger.w(TAG, "注入 git 凭据到远程失败", it) }
+                    authCooldown.credentialRevision(cfg)
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; FileLogger.w(TAG, "注入 git 凭据到远程失败", it) }.getOrNull()
             }
         }
     }
@@ -732,11 +711,13 @@ class RemoteSshConnection @Inject constructor(
      * 撤销远程注入：删除 App 管理的三个配置/凭据文件。
      * `GIT_CONFIG_GLOBAL` 指向不存在的文件时 git 静默跳过，注入即失效，服务器用户配置不受影响。
      */
-    suspend fun removeGitCredentialConfig() {
+    suspend fun removeGitCredentialConfig(shouldApply: () -> Boolean) {
+        val cfg = config ?: return
         val client = sshClient ?: return
         val home = remoteHome ?: return
         val aharouDir = home.trimEnd('/') + "/.aharou"
-        credentialSyncMutex.withLock {
+        authCooldown.withCredentialSync(cfg) {
+            if (!shouldApply()) return@withCredentialSync
             withContext(Dispatchers.IO) {
                 runCatching {
                     val session = client.startSession()
@@ -748,22 +729,24 @@ class RemoteSshConnection @Inject constructor(
                     )
                     session.exec("rm -f ${managedFiles.joinToString(" ") { shellQuote(it) }} 2>/dev/null; echo done").join()
                     session.close()
+                    authCooldown.credentialsChanged(cfg)
                     FileLogger.i(TAG, "已撤销远程 git 凭据注入")
-                }.onFailure { FileLogger.w(TAG, "撤销远程 git 凭据注入失败", it) }
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; FileLogger.w(TAG, "撤销远程 git 凭据注入失败", it) }
             }
         }
     }
 
     /** exec + printf 写一个文本文件到远程，内容与路径都由 [shellQuote] 转义。 */
     private suspend fun writeRemoteFile(client: SSHClient, dest: String, content: String) {
-        val session = client.startSession()
         // 写临时文件再 mv 覆盖：直接 `>` 写会在中途断连时留下空或半截文件，凭据/ gitconfig
         // 一次写坏后续 git 操作就报看不懂的错。mv 同分区是原子替换。
         val tmp = "$dest.tmp"
-        session.exec(
-            "printf %s ${shellQuote(content)} > ${shellQuote(tmp)} && mv -f ${shellQuote(tmp)} ${shellQuote(dest)}"
-        ).join()
-        session.close()
+        client.startSession().use { session ->
+            val command = session.exec("printf %s ${shellQuote(content)} > ${shellQuote(tmp)} && mv -f ${shellQuote(tmp)} ${shellQuote(dest)}")
+            command.join()
+            command.close()
+            check(command.exitStatus == 0) { "Remote file write did not complete: $dest" }
+        }
     }
 
     private fun enc(part: String): String = java.net.URLEncoder.encode(part, "UTF-8")
