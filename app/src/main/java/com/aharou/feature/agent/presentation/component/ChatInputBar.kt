@@ -200,7 +200,7 @@ internal fun ChatInputBar(
     onMoveQueued: (Int, Int) -> Unit = { _, _ -> },
     onEditQueued: (QueuedRequest) -> Unit = {},
     onInterjectQueued: (String) -> Unit = {},
-    tokenProgress: Float = 0f,
+    tokenProgress: Float? = null,
     tokenEstimated: Boolean = false,
     contextBreakdown: ContextBreakdown? = null,
     dashboardState: ProviderDashboardState = ProviderDashboardState.Idle,
@@ -823,7 +823,7 @@ internal fun SendButton(
     hasContent: Boolean,
     isBusy: Boolean,
     canForceStop: Boolean,
-    tokenProgress: Float,
+    tokenProgress: Float?,
     tokenEstimated: Boolean,
     contextBreakdown: ContextBreakdown? = null,
     onSend: () -> Unit,
@@ -850,14 +850,20 @@ internal fun SendButton(
         else -> Color.White
     }
     val arcColor = buttonColor.copy(alpha = 0.85f)
-    val clampedProgress = tokenProgress.coerceIn(0f, 1f)
+    val clampedProgress = tokenProgress?.coerceIn(0f, 1f)
     Box(
         modifier = Modifier
             .padding(Spacing.xs)
             .size(44.dp),
         contentAlignment = Alignment.Center
     ) {
-        if (clampedProgress > 0f) {
+        if (clampedProgress == null) {
+            val unknown = stringResource(R.string.chat_context_usage_unknown)
+            Canvas(Modifier.size(44.dp).semantics { contentDescription = unknown }) {
+                drawCircle(color = arcColor.copy(alpha = 0.35f), radius = size.minDimension / 2 - 1.5.dp.toPx(),
+                    style = Stroke(width = 2.dp.toPx(), pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 3.dp.toPx()))))
+            }
+        } else if (clampedProgress > 0f) {
             val usageLabel = stringResource(
                 if (tokenEstimated) R.string.chat_context_usage_estimated else R.string.chat_context_usage,
                 (clampedProgress * 100).toInt()

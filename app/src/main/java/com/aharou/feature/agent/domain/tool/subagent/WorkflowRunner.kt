@@ -39,9 +39,9 @@ class WorkflowRunner @Inject constructor(
 ) {
 
     /** 列工作流清单；给了 [workflow] 就展开它的团队链。 */
-    fun list(target: String): ToolResult {
+    fun list(target: String, execution: com.aharou.feature.agent.domain.execution.ExecutionBinding? = null): ToolResult {
         val entries = try {
-            workflowRepository.listAll()
+            (execution?.let(workflowRepository::forExecution) ?: workflowRepository).listAll()
         } catch (e: Exception) {
             FileLogger.e(TAG, "读取工作流预设失败", e)
             return ToolResult.Error("读取工作流预设失败：${e.message ?: "未知错误"}", "WORKFLOW_LIST_FAILED")
@@ -102,6 +102,7 @@ class WorkflowRunner @Inject constructor(
      */
     suspend fun run(
         args: Map<String, JsonElement>,
+        execution: com.aharou.feature.agent.domain.execution.ExecutionBinding? = null,
         exec: suspend (JsonArray) -> ToolResult
     ): ToolResult {
         val name = arg(args, "workflow")
@@ -114,24 +115,39 @@ class WorkflowRunner @Inject constructor(
         }
 
         val workflow = try {
-            workflowRepository.find(name)
+            (execution?.let(workflowRepository::forExecution) ?: workflowRepository).find(name)
         } catch (e: Exception) {
             FileLogger.e(TAG, "读取工作流预设失败", e)
             return ToolResult.Error("读取工作流预设失败：${e.message ?: "未知错误"}", "WORKFLOW_LIST_FAILED")
         } ?: return ToolResult.Error("工作流预设不存在：$name（先用 action=\"teams\" 查）", "WORKFLOW_NOT_FOUND")
 
         val enabled: List<AgentDefinition> = try {
-            agentDefinitionRepository.listEnabled().map { it.definition }
+            (execution?.let { agentDefinitionRepository.listForExecution(it) } ?: agentDefinitionRepository.listEnabled()).map { it.definition }
         } catch (e: Exception) {
             FileLogger.e(TAG, "读取子代理定义失败", e)
             return ToolResult.Error("读取子代理定义失败：${e.message ?: "未知错误"}", "AGENT_LIST_FAILED")
         }
 
         val teams = try {
-            teamRepository.listAll().associateBy { it.team.name.lowercase() }
+            (execution?.let(teamRepository::forExecution) ?: teamRepository).listAll().associateBy { it.team.name.lowercase() }
         } catch (e: Exception) {
             FileLogger.e(TAG, "读取团队预设失败", e)
             return ToolResult.Error("读取团队预设失败：${e.message ?: "未知错误"}", "TEAM_LIST_FAILED")
+        }
+
+        fun planLayer(index: Int, brief: String): TeamRunner.Plan {
+            val ref = workflow.teams[index]
+            val team = teams[ref.teamName.lowercase()]?.team ?: return TeamRunner.Plan.Rejected("TEAM_NOT_FOUND",
+                "工作流「${workflow.name}」第 ${index + 1} 层引用的团队「${ref.teamName}」不存在或已禁用。可用团队：${teams.values.joinToString("、") { it.team.name }}")
+            return TeamRunner.buildWorkflowLayer(workflow, index + 1, ref, team, goal, brief, enabled, maxRunningSource.maxRunning())
+        }
+        // 后续层的固定配置同样先检查，避免第一层已写文件才发现后续团队或角色无效。
+        for (index in workflow.teams.indices) {
+            val checked = planLayer(index, "")
+            if (checked is TeamRunner.Plan.Rejected) return ToolResult.Error(checked.message, checked.code)
+            val pipeline = (checked as TeamRunner.Plan.Ready).pipeline
+            val preflight = TaskPipelinePlan.prepare(pipeline, maxRunningSource.maxRunning())
+            if (preflight is TaskPipelinePlan.Plan.Rejected) return preflight.error
         }
 
         val ledger = WorkflowOrchestrator.RejectLedger(workflow.maxRejectRounds)
@@ -143,23 +159,8 @@ class WorkflowRunner @Inject constructor(
         while (layerIndex < workflow.layerCount) {
             val layer = layerIndex + 1
             val ref = workflow.teams[layerIndex]
-            val team = teams[ref.teamName.lowercase()]?.team
-                ?: return ToolResult.Error(
-                    "工作流「${workflow.name}」第 $layer 层引用的团队「${ref.teamName}」不存在或已禁用。" +
-                        "可用团队：${teams.values.joinToString("、") { it.team.name }}",
-                    "TEAM_NOT_FOUND"
-                )
-
-            val layerPlan = TeamRunner.buildWorkflowLayer(
-                workflow = workflow,
-                layerIndex = layer,
-                ref = ref,
-                team = team,
-                goal = goal,
-                upstreamBrief = brief,
-                enabled = enabled,
-                maxRunning = maxRunningSource.maxRunning()
-            )
+            val team = teams.getValue(ref.teamName.lowercase()).team
+            val layerPlan = planLayer(layerIndex, brief)
             val pipeline = when (layerPlan) {
                 is TeamRunner.Plan.Rejected -> return ToolResult.Error(layerPlan.message, layerPlan.code)
                 is TeamRunner.Plan.Ready -> layerPlan.pipeline

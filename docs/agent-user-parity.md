@@ -56,10 +56,13 @@
 | 删除文件 | `ChatDrawer.kt:1018`、`:1075` → `FileBrowseController.kt:332`；沙盒浏览器 `feature/sandbox/FileBrowserScreen.kt:363` | 部分 | 无专用 delete；只能 `Bash` `rm` | 同上；且 `rm` 走 shell，绕开了 UI 的删除确认 |
 | 复制 / 剪切 / 粘贴 | `ChatDrawer.kt:1024`、`:1028`、`:1035`（粘贴覆盖 `:404`）→ `FileBrowseController.kt:345`、`:350`、`:365` | 部分 | 无专用工具；`Bash` `cp`/`mv` | 同上 |
 | 打开 / 预览文件 | `ChatDrawer.kt`（`onOpenFile`）→ `MainActivity.kt`；沙盒 `FileBrowserScreen.kt` → `FilePreviewScreen.kt` | 有 | `readFile`（`AgentModule.kt:449`）、`viewImage`（`:452`） | 界面支持SVG预览；聊天SVG文字链接打开源码编辑器，支持当前工作区的实际绝对路径；文本打开上限100 MiB，超过20 MiB需确认且不截断内容；工具读取仍有单次输出预算 |
+| 选择子代理执行隔离 | `task` 派发卡片显示目录、分支与基准 | 有 | `task create / pipeline / team_run isolation=shared|worktree` | 默认继承当前执行目录；独立树不带未提交修改，流程预检后建树、返工共用；准备失败释放对应名额，写范围追加保存后生效；手动压缩、图片附件重取及输出归档使用原绑定；SSH命令/文件/终端按目标持有连接，终端按执行与服务器身份复用，断线不自动重放；准备完成后的启动失败保留绑定，子树正常提交后可继续使用；无自动合并/推送/删除，也不是OS沙箱 |
+| 重新校验执行工作树 | 子会话准备状态、父会话“流水线工作树”列表与重新校验按钮 | 有 | `task read/list/revalidate id + executionId`，流水线 id 来自 `list.pipelines` | 流水线登记持久保存父归属，首层建树前预留名额、后续逐层申请；校验保护活跃引用并保留原写范围，不自动启动或切换父目录；旧未知归属不认领，删除登记保留树，备份保存绑定元数据 |
+| 检查点执行定位 | 回退与恢复时间线 | 部分 | 文件工具写入在资源锁内记录绑定及摘要 | 确认锁定会话与检查点，撤销锁定备份节点；仅恢复代码时确认完整范围无文件快照，则提示并保留任务、队列与对话；预览按真实文件计数，整条快照链有冲突就跳过；撤销分别反馈跳过和失败，不操作当前选中的其他项目 |
 | 查看已读文件变化提醒 | 会话中的系统通知条 | 有 | 文件工具结果中的 `file_change`，或下一次正常会话开始时注入 | 按实际文件资源定位；只提醒重新读取与核对依赖，不更新他人的读取基线，也不自动唤醒空闲会话 |
 | 编辑器同步外部修改 | `CodeEditorScreen.kt` → `EditorFileRefresh.kt` / `CodeEditorViewModel.kt` | 部分 | 文件工具写入会通知编辑器；`readFile` 读取磁盘最新内容 | 无未保存修改时更新显示与快照，有草稿时保留并提示；本地监听和本地/SSH返回复查，不向AI暴露或替换用户未保存草稿 |
 | 分享文件 / 文件夹 | `FileTreeActionSheet.kt` → `FileShareViewModel.kt` → `WorkspaceShareLauncher.kt` | 部分 | `sendFile` 向聊天区交付文件 | 用户可用系统分享面板发给其它应用，文件夹自动ZIP；工具不代替用户选择系统分享目标 |
-| 重新生成最后一轮回复 | 用户 / 助手消息的 `MessageActionsBottomSheet.kt` → `MessageRegenerator.kt` | 无 | 未提供专用工具 | 复用原用户消息与附件、保留旧回答变体；历史轮次不显示入口 |
+| 重新生成最后一轮回复 | 用户 / 助手消息的 `MessageActionsBottomSheet.kt` → `MessageRegenerator.kt` | 无 | 未提供专用工具 | 复用原用户消息与附件、保留旧回答变体；普通停止后等待旧轮收尾再接续，两类消息入口共用交接；历史轮次不显示入口 |
 
 ## 4. 模型与供应商配置
 
@@ -70,6 +73,8 @@
 | 删除供应商 | `ProvidersAndLogSection.kt:114` | 有 | `config` `action=remove path=providers id=<id>`（`ConfigProviderFields.kt:470`） | 无 |
 | 选当前会话的模型 | `component/ChatModelSheet.kt:56`（`ModelIconButton`）、`:89`（`onSelect`）→ `ChatInputBar.kt:584` → `AIChatPanel.kt:1505` | 无 | 未找到（`sessions` 只读，`SessionTool.kt:31`；config 无会话级模型字段） | **缺口**：只能改全局默认/角色模型，不能改当前会话 |
 | 设全局角色模型（默认/标题/压缩/视觉/生图） | `component/DefaultModelsSection.kt:93`、挂载 `SettingsScreen.kt:1024` | 有 | `config` `model.roles.default` / `.default_effort` / `.title` / `.compaction` / `.vision` / `.image_gen`（`feature/settings/data/ConfigModelRoleFields.kt:41`、`:51`、`:82`、`:92`、`:102`、`:112`） | 无 |
+| 摘要与消息操作 | 聊天编辑/删除/回退/回答变体/分叉 | 部分 | 会话历史由摘要来源事务统一维护 | 尾部操作保留前面有效摘要，来源变化只撤销受影响依赖；分叉保留执行状态、必需标志与写范围，不带未来摘要；仅代码恢复不改聊天，旧未知来源保守展开 |
+| 设置压缩总期限 | 偏好设置 → 网络 → 压缩总期限（`GeneralSettingsSection.kt`） | 有 | `config` `app.compaction_timeout_sec` | 默认120秒，0不限时；每次压缩快照读取，独立于流式首字节超时；随应用设置备份 |
 | 改采样温度 | `CustomRequestSheet.kt`（请求体 JSON） | 有 | `config` `custom_request.global.body` 或 `providers.<id>.custom_request.body` / `providers.<id>.models.<model>.custom_request.body` | 自定义请求体按供应商协议填写，需确认模型支持 |
 | 改思考强度（reasoning effort） | `ChatModelSheet.kt` 模型标签 → `ModelReasoningSheet` | 部分 | `config` `providers.<id>.models.<model>.reasoning_effort` | 模型默认值可改；当前会话档位没有独立写入接口 |
 | 配置模型推理映射 | `ReasoningConfigSheet.kt`（模型编辑／聊天思考标签） | 有 | `config` `providers.<id>.models.<model>.reasoning_config` | JSON预览常显，参数详情与覆盖来源独立默认折叠；敏感字段加密审计，固定请求体最后覆盖 |
@@ -175,7 +180,7 @@
 
 | 用户能做什么 | 界面入口（file:line） | Agent 有对应工具吗 | 工具名与入口（file:line） | 差距说明 |
 |---|---|---|---|---|
-| 导出备份到本地文件 | `feature/backup/presentation/BackupSection.kt:357`（`exportLauncher`）、`BackupViewModel.kt:133` | 无 | 未找到 | **缺口**：导出要系统文件选择器 + 加密口令，agent 无法代做 |
+| 导出备份到本地文件 | `feature/backup/presentation/BackupSection.kt:357`（`exportLauncher`）、`BackupViewModel.kt:133` | 无 | 未找到 | **缺口**：导出要系统文件选择器 + 加密口令，agent 无法代做；聊天、摘要来源和执行登记使用同一数据库快照，归档在事务外校验，来源不可用报告导出失败 |
 | 从备份导入/恢复 | `BackupSection.kt:380`（`viewModel.import`）、`BackupViewModel.kt:149` | 无 | 未找到 | **缺口** |
 | 改导出范围（8 个开关） | `BackupSection.kt:135-195` | 有 | `config` `backup.providers` / `.remote_connections` / `.chat_history` / `.mcp_servers` / `.permission_rules` / `.app_settings` / `.workspace_files` / `.memory_and_soul`（`feature/settings/data/ConfigBackupFields.kt:54-71`） | 无 |
 | 网络备份目标增删改/测试连通 | `BackupSection.kt:336`（上传入口）、`BackupViewModel.kt:345`、`:355`、`:359` | 无 | 未找到 | **缺口** |

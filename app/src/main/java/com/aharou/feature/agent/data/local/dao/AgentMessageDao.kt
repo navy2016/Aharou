@@ -16,14 +16,14 @@ interface AgentMessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(messages: List<AgentMessageEntity>)
 
-    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC, id ASC")
     fun getMessagesBySession(sessionId: String): Flow<List<AgentMessageEntity>>
 
-    @Query("SELECT * FROM (SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp DESC LIMIT :limit) ORDER BY timestamp ASC")
+    @Query("SELECT * FROM (SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp DESC LIMIT :limit) ORDER BY timestamp ASC, id ASC")
     fun getMessagesBySessionPaged(sessionId: String, limit: Int): Flow<List<AgentMessageEntity>>
 
     /** 一次性读取（非 Flow），用于跨请求重建上下文历史。 */
-    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    @Query("SELECT * FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC, id ASC")
     suspend fun getMessagesBySessionOnce(sessionId: String): List<AgentMessageEntity>
 
     /**
@@ -33,11 +33,24 @@ interface AgentMessageDao {
     @Query("SELECT id, sessionId, role, content, timestamp, toolCallsJson, toolCallId, toolName, " +
         "attachmentsJson, reasoning, signature, thinkingBlocksJson, inputTokens, isCompacted, " +
         "isContextExcluded, isContextSummary, isCompactionMarker " +
-        "FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+        "FROM agent_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC, id ASC")
     suspend fun getHistoryRowsBySessionOnce(sessionId: String): List<HistoryRow>
 
     @Query("DELETE FROM agent_messages WHERE sessionId = :sessionId")
-    suspend fun deleteBySession(sessionId: String)
+    suspend fun deleteSessionRows(sessionId: String)
+
+    @Query("DELETE FROM context_summary_sources WHERE summaryId IN (SELECT summaryId FROM context_summaries WHERE sessionId = :sessionId)")
+    suspend fun deleteSessionSummarySources(sessionId: String)
+
+    @Query("DELETE FROM context_summaries WHERE sessionId = :sessionId")
+    suspend fun deleteSessionSummaries(sessionId: String)
+
+    @Transaction
+    suspend fun deleteBySession(sessionId: String) {
+        deleteSessionSummarySources(sessionId)
+        deleteSessionSummaries(sessionId)
+        deleteSessionRows(sessionId)
+    }
 
     @Query("UPDATE agent_messages SET isCompacted = 1, compactedBySummaryId = :summaryId WHERE sessionId = :sessionId AND id IN (:headIds) AND isContextExcluded = 0")
     suspend fun markMessagesCompactedByIds(sessionId: String, headIds: List<String>, summaryId: String)
@@ -59,22 +72,21 @@ interface AgentMessageDao {
         resetLastInputTokens(sessionId)
     }
 
-    @Query("DELETE FROM agent_messages WHERE sessionId = :sessionId AND (isCompactionMarker = 1 OR isContextSummary = 1)")
-    suspend fun deleteCompactionMessages(sessionId: String)
+    @Query("DELETE FROM agent_messages")
+    suspend fun deleteAllMessageRows()
 
-    @Query("UPDATE agent_messages SET isCompacted = 0, compactedBySummaryId = NULL WHERE sessionId = :sessionId AND timestamp < :cutoff AND isCompacted = 1 AND isContextExcluded = 0 AND isContextSummary = 0 AND isCompactionMarker = 0")
-    suspend fun restoreCompactedMessagesBefore(sessionId: String, cutoff: Long)
+    @Query("DELETE FROM context_summary_sources")
+    suspend fun deleteAllSummarySources()
+
+    @Query("DELETE FROM context_summaries")
+    suspend fun deleteAllSummaries()
 
     @Transaction
-    suspend fun rewindConversation(sessionId: String, cutoff: Long) {
-        deleteCompactionMessages(sessionId)
-        restoreCompactedMessagesBefore(sessionId, cutoff)
-        deleteMessagesFromTimestamp(sessionId, cutoff)
-        resetLastInputTokens(sessionId)
+    suspend fun deleteAllMessages() {
+        deleteAllSummarySources()
+        deleteAllSummaries()
+        deleteAllMessageRows()
     }
-
-    @Query("DELETE FROM agent_messages")
-    suspend fun deleteAllMessages()
 
     @Query("SELECT * FROM agent_messages WHERE id = :id LIMIT 1")
     suspend fun getMessageById(id: String): AgentMessageEntity?
@@ -85,6 +97,9 @@ interface AgentMessageDao {
 
     @Query("UPDATE agent_messages SET content = :content WHERE id = :id")
     suspend fun updateMessageContent(id: String, content: String)
+
+    @Query("DELETE FROM agent_messages WHERE sessionId = :sessionId AND id IN (:ids)")
+    suspend fun deleteIds(sessionId: String, ids: List<String>)
 
     @Query("DELETE FROM agent_messages WHERE id = :id")
     suspend fun deleteMessageById(id: String)
@@ -139,7 +154,7 @@ interface AgentMessageDao {
         interruptedContent: String
     ): Int
 
-    @Query("SELECT * FROM agent_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp ASC")
+    @Query("SELECT * FROM agent_messages WHERE content LIKE '%' || :query || '%' ORDER BY timestamp ASC, id ASC")
     suspend fun searchMessages(query: String): List<AgentMessageEntity>
 
     /**
@@ -172,7 +187,7 @@ interface AgentMessageDao {
     @Query("SELECT COUNT(*) FROM agent_messages WHERE sessionId = :sessionId AND timestamp >= :timestamp")
     suspend fun countMessagesFromTimestamp(sessionId: String, timestamp: Long): Int
 
-    @Query("SELECT * FROM agent_messages ORDER BY timestamp ASC")
+    @Query("SELECT * FROM agent_messages ORDER BY timestamp ASC, id ASC")
     suspend fun getAllOnce(): List<AgentMessageEntity>
 
     /** 分页读取（keyset：按 timestamp,id 字典序取 [limit] 条），供备份流式导出。 */

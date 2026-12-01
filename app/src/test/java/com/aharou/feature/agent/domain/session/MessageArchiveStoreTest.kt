@@ -74,6 +74,23 @@ class MessageArchiveStoreTest {
         assertEquals(7, root.walkTopDown().count { it.isFile })
     }
 
+    @Test fun summarySourceReadChecksTheWholeArchiveButKeepsABoundedHead() = runTest {
+        val original = entity("source".repeat(50_000))
+        val stored = store.prepareForStorage(original)
+        val restored = store.restoreCompactionSource(stored, 1_000)
+        assertTrue(restored.content.startsWith(original.content.take(1_000)))
+        assertTrue(restored.content.contains("bytes omitted"))
+        root.walkTopDown().first { it.isFile }.appendText("changed")
+        assertTrue(runCatching { store.restoreCompactionSource(stored, 1_000) }.exceptionOrNull() is IOException)
+    }
+
+    @Test fun missingSummarySourceArchiveIsReportedRatherThanSummarizedAsComplete() = runTest {
+        val stored = store.prepareForStorage(entity("source".repeat(50_000)))
+        store.deleteMessage(stored.sessionId, stored.id)
+        assertTrue(runCatching { store.restoreCompactionSource(stored, 1_000) }.exceptionOrNull() is IOException)
+        assertTrue(store.restore(stored).content.endsWith(MessageArchiveStore.UNAVAILABLE_MARKER))
+    }
+
     @Test
     fun smallMessagesDoNotCreateArchives() = runTest {
         val original = entity().copy(reasoning = "thinking", thinkingBlocksJson = "[]")

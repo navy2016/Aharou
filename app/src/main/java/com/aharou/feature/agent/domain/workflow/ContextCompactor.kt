@@ -2,7 +2,6 @@ package com.aharou.feature.agent.domain.workflow
 
 import android.os.SystemClock
 import com.aharou.core.util.FileLogger
-import com.aharou.feature.agent.data.local.dao.AgentMessageDao
 import com.aharou.feature.agent.data.local.dao.LlmCallRecordDao
 import com.aharou.feature.agent.data.local.entity.AgentMessageEntity
 import com.aharou.feature.agent.data.local.entity.LlmCallRecordEntity
@@ -14,9 +13,9 @@ import com.aharou.feature.agent.domain.model.id
 import com.aharou.feature.agent.domain.prompt.SystemPromptProvider
 import com.aharou.feature.agent.domain.provider.AIProvider
 import com.aharou.feature.agent.domain.provider.AIResponse
+import com.aharou.feature.agent.domain.provider.inputBudget
 import com.aharou.feature.agent.domain.session.MessagePersistenceUseCase
 import com.aharou.feature.agent.domain.tool.AgentTool
-import com.aharou.feature.agent.domain.tool.foldStoredToolResults
 import com.aharou.feature.agent.presentation.MessageRole
 import com.aharou.feature.settings.data.remote.ModelMetadataService
 import com.aharou.feature.agent.domain.privacy.maskIfNeeded
@@ -26,13 +25,13 @@ import com.aharou.feature.settings.data.repository.GeneralSettingsRepository
 import com.aharou.feature.settings.domain.model.ModelContextPolicy
 import com.aharou.feature.settings.domain.model.ProviderType
 import com.aharou.feature.workspace.domain.FileAccessProvider
-import com.aharou.feature.workspace.domain.PathHomeResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlinx.coroutines.withContext
@@ -42,32 +41,21 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 
-data class CompactionResult(
-    val messages: List<AgentMessage>,
-    val compacted: Boolean
-)
-
 @Singleton
 class ContextCompactor @Inject constructor(
-    private val agentMessageDao: AgentMessageDao,
     private val modelMetadataService: ModelMetadataService,
     private val systemPromptProvider: SystemPromptProvider,
     private val llmCallRecordDao: LlmCallRecordDao,
     private val generalSettingsRepository: GeneralSettingsRepository,
     private val messagePersistenceUseCase: MessagePersistenceUseCase,
-    private val fileAccess: FileAccessProvider,
-    private val pathHomeResolver: PathHomeResolver, private val memoryDigestWriter: MemoryDigestWriter
+    private val memoryDigestWriter: MemoryDigestWriter
 ) {
-    // 失败材料拉黑表：key = 材料指纹，value = 最近一次失败（含是否属于「换模型也压不下」的确定性失败）。
-    private val failedMaterials = LinkedHashMap<String, FailedMaterial>()
-
-    /** 确定性失败（这段历史压不下）额外按会话拉黑：材料指纹随切分点移动，只按材料记等于没记。 */
-    private val failedSessions = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    internal var monotonicTime: () -> Long = SystemClock::elapsedRealtime
+    private val cooldown = CompactionCooldown { monotonicTime() }
 
     /**
      * 压缩主体（组装、token 估算、分块切分）跑的调度器。默认挑到后台，避免长历史在主线程上掉帧；
@@ -75,14 +63,11 @@ class ContextCompactor @Inject constructor(
      */
     internal var backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default
 
-    /** 分级裁剪的规划与执行（级别定义、最小够用前缀、落盘/骨架化都在 [ContextTrimPlanner]）。 */
-    private val trimPlanner = ContextTrimPlanner(fileAccess, pathHomeResolver)
     internal companion object {
         const val TAG = "ContextCompactor"
 
         /**
-         * 确定性失败（[RETAINED_REASON] / [OVER_BUDGET_REASON]：这段历史换模型也压不下）的拉黑有效期。
-         * 这类失败重试没有意义，拉黑只是免得每轮白跑一次摘要。
+         * 相同材料与预算条件下的容量失败冷却。模型、预算或配置变化会形成新键。
          */
         const val FAILED_MATERIAL_TTL_MS = 60_000L
 
@@ -118,9 +103,6 @@ class ContextCompactor @Inject constructor(
          */
         const val SUMMARY_RETRY_MAX_OUTPUT_TOKENS = 16_384
 
-        /** 一次完整压缩的总时长上限：超出即放弃本轮（保留原历史），避免长时间「一直在压缩」。 */
-        const val SUMMARY_DEADLINE_MS = 120_000L
-
         /**
          * 分块摘要只分配这么多比例的预算。本地估算按 4 个 ASCII 字符 1 token 折算，对代码、
          * JSON、工具输出这类密集内容低估 25%~60%；按乐观预算切满一块，摘要请求的实际 token
@@ -151,7 +133,7 @@ class ContextCompactor @Inject constructor(
         const val ALREADY_FAILED_REASON =
             "这段历史刚压缩失败过，暂不重复尝试。过几秒会自动放开，也可以手动压缩立即再试。"
         const val TIMEOUT_REASON =
-            "压缩摘要请求超时（模型或上游长时间没有响应）。可以稍后重试，或换一个响应更快的压缩模型。"
+            "压缩等待超时。可以在偏好设置中增加压缩总期限，或换一个响应更快的压缩模型。"
         const val KEY_REASON =
             "压缩用的模型鉴权失败（API Key 无效或权限不足）。请到设置里检查该供应商的 Key，或换一个压缩模型。"
         const val UPSTREAM_REASON =
@@ -197,17 +179,18 @@ class ContextCompactor @Inject constructor(
     private data class PreparedCompaction(
         val messages: List<AgentMessage>, val headIds: List<String>,
         val markerId: String, val summaryId: String, val summary: String,
-        val anchorTs: Long?, val blockCount: Int, val tokens: Int
+        val anchorTs: Long?, val blockCount: Int, val tokens: Int,
+        val history: List<AgentMessage>,
+        val snapshot: com.aharou.feature.agent.domain.session.CompactionSourceSnapshot?
     )
-
-    /** 一条失败记录：确定性失败拉长拉黑窗口，API 类失败只短暂拦截。 */
-    private class FailedMaterial(val failedAt: Long, val deterministic: Boolean)
 
     /** 一次压缩调用的可变进度：跨降级级别共享，外层 catch/finally 靠它记失败名单、收尾事件与文案。 */
     private class CompactionProgress {
         var summaryStarted = false
         var materialKey: String? = null
         var recorded = false
+        var localResult: CompactionResult? = null
+        var committed: CompactionResult? = null
         var lastError: Throwable? = null
         val attempts = mutableListOf<String>()
 
@@ -216,23 +199,6 @@ class ContextCompactor @Inject constructor(
         /** 失败卡片上补一句「试过哪几级」，用户才能判断是模型问题还是这段历史真的压不下。 */
         fun describeAttempts(): String = if (attempts.isEmpty()) "" else "\n已尝试的降级级别：${attemptsText()}"
     }
-
-    /** 与摘要模型无关的压缩规划：预算、切分、保留段、落库锚点只算一次，三级降级共用同一份。 */
-    private data class CompactionPlan(
-        val messages: List<AgentMessage>,
-        val inputBudget: Int,
-        val estimatedTokens: Int,
-        val currentTokens: Int,
-        val head: List<AgentMessage>,
-        val material: List<AgentMessage>,
-        val tail: List<AgentMessage>,
-        val headIds: List<String>,
-        val anchorTs: Long?,
-        val sendsImages: Boolean,
-        val systemPrompt: String,
-        val tools: List<AgentTool>,
-        val materialKey: String
-    )
 
     /**
      * 校验失败抛的是英文原句，会直接落库渲染成卡片，这里换成用户能看懂并照做的说法。
@@ -252,221 +218,171 @@ class ContextCompactor @Inject constructor(
             text.contains("timeout") || text.contains("timed out") -> TIMEOUT_REASON
             text.contains("http 429") || text.contains("rate limit") || text.contains("quota") ||
                 text.contains("http 400") || text.contains("http 5") -> UPSTREAM_REASON
-            else -> raw
+            raw == OVERHEAD_REASON -> OVERHEAD_REASON
+            raw.contains("archive", ignoreCase = true) || error is java.io.FileNotFoundException ->
+                "Original message archive is unavailable or damaged; no new summary was saved."
+            raw.contains("budget", ignoreCase = true) -> OVER_BUDGET_REASON
+            raw.contains("History") || raw.contains("timestamp anchor") ->
+                "Compaction material or timestamp anchor is incomplete. Retry after the current turn finishes."
+            else -> "Compaction failed (${error.javaClass.simpleName}). Retry later."
         }
     }
 
-    /**
-     * 记一条失败材料：只有「换模型也压不下」的确定性失败拉长窗口，API 类失败几秒后就放开，
-     * 否则换供应商后重试仍会被同一份材料拦住（issue #23 的现场）。
-     */
-    private fun recordFailure(key: String?, reason: String, sessionId: String?) {
-        if (key == null) return
-        val deterministic = reason == RETAINED_REASON || reason == OVER_BUDGET_REASON
-        synchronized(failedMaterials) {
-            failedMaterials[key] = FailedMaterial(System.currentTimeMillis(), deterministic)
-            if (failedMaterials.size > 64) failedMaterials.remove(failedMaterials.keys.first())
-        }
-        // 历史太长压不下与「哪一份材料」无关，按会话记才不会因切分点移动而失效（线上曾连续重做上百次）。
-        if (deterministic && !sessionId.isNullOrBlank()) {
-            failedSessions[sessionId] = System.currentTimeMillis()
-            if (failedSessions.size > 64) failedSessions.remove(failedSessions.keys.first())
-        }
-    }
-
-    private fun isBlacklisted(key: String, sessionId: String?): Boolean {
-        val failedAt = if (sessionId.isNullOrBlank()) 0L else failedSessions[sessionId] ?: 0L
-        if (failedAt > 0L && System.currentTimeMillis() - failedAt <= FAILED_MATERIAL_TTL_MS) return true
-        val failed = synchronized(failedMaterials) { failedMaterials[key] } ?: return false
-        val ttl = if (failed.deterministic) FAILED_MATERIAL_TTL_MS else TRANSIENT_MATERIAL_TTL_MS
-        return System.currentTimeMillis() - failed.failedAt <= ttl
-    }
-
-    private fun materialFingerprint(sessionId: String?, provider: AIProvider, head: List<AgentMessage>): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        listOf(sessionId.orEmpty(), provider.providerId, provider.model).forEach {
-            digest.update(it.toByteArray(Charsets.UTF_8))
-            digest.update(0.toByte())
-        }
-        head.forEach {
-            digest.update(it.id.toByteArray(Charsets.UTF_8))
-            digest.update(CompactionText.project(it).toByteArray(Charsets.UTF_8))
-            digest.update(0.toByte())
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+    private fun recordFailure(key: String?, reason: String) {
+        if (key != null) cooldown.record(key, reason == RETAINED_REASON || reason == OVER_BUDGET_REASON)
     }
 
     suspend fun compactIfNeeded(
         messages: List<AgentMessage>,
         aiProvider: AIProvider,
+        archiveAccess: FileAccessProvider,
         sessionId: String? = null,
         force: Boolean = false,
-        windowProvider: AIProvider? = null,
-        systemPrompt: String = "",
-        tools: List<AgentTool> = emptyList(),
-        currentInputTokens: Int = 0,
+        request: CompactionRequest,
         onEvent: suspend (AgentEvent) -> Unit = {}
     ): CompactionResult {
         // 隐身会话的消息只在内存、库里没有可标记压缩的行，压缩既无意义又会把摘要写进库，直接跳过。
         if (sessionId != null && messagePersistenceUseCase.isGhost(sessionId)) {
-            return CompactionResult(messages, compacted = false)
+            return CompactionResult(messages, CompactionOutcome.Unchanged)
         }
         // 组装、token 估算、分块切分都是纯 CPU 活，历史长时在主线程上跑会明显掉帧；整段挑到 Default。
         // 事件回调要放回调用方原本的上下文（去掉 Job 重建），否则 CompactionFinished 之类的
         // UI 更新会落到别的作用域里。
         val eventContext = currentCoroutineContext().minusKey(Job)
+        val deadline = currentCoroutineContext()[CompactionDeadline]
+            ?: CompactionDeadline(generalSettingsRepository.compactionTimeoutSec().toLong() * 1_000, monotonicTime)
         return withContext(backgroundDispatcher) {
-            compactOnBackground(
-                messages, aiProvider, sessionId, force, windowProvider, systemPrompt, tools,
-                currentInputTokens
+            val result = compactOnBackground(messages, aiProvider, sessionId, force, request,
+                ContextTrimPlanner(archiveAccess.forStrictRead()), deadline
             ) { event -> withContext(eventContext) { onEvent(event) } }
+            val measured = result.copy(usage = request.usage(result.messages))
+            withContext(eventContext) { onEvent(requireNotNull(measured.usage)) }
+            measured
         }
     }
 
-    /** [compactIfNeeded] 的执行体（在 Default 调度器上跑）。 */
+    suspend fun projectLocally(messages: List<AgentMessage>, request: CompactionRequest, archiveAccess: FileAccessProvider): List<AgentMessage> =
+        withContext(backgroundDispatcher) {
+            localContextProjection(messages, request, ContextTrimPlanner(archiveAccess.forStrictRead()),
+                generalSettingsRepository.compactionThresholdPercent(), generalSettingsRepository.softCompactionThresholdPercent())
+        }
+
     private suspend fun compactOnBackground(
-        messages: List<AgentMessage>,
-        aiProvider: AIProvider,
-        sessionId: String?,
-        force: Boolean,
-        windowProvider: AIProvider?,
-        systemPrompt: String,
-        tools: List<AgentTool>,
-        currentInputTokens: Int,
+        messages: List<AgentMessage>, aiProvider: AIProvider, sessionId: String?, force: Boolean,
+        request: CompactionRequest, trimPlanner: ContextTrimPlanner, deadline: CompactionDeadline,
         onEvent: suspend (AgentEvent) -> Unit
     ): CompactionResult {
-        val unchanged = CompactionResult(messages, compacted = false)
+        val unchanged = CompactionResult(messages, CompactionOutcome.Unchanged)
         if (messages.isEmpty()) return unchanged
         val progress = CompactionProgress()
         try {
-            // 规划与整条降级链共用这一个总时长上限：三级串起来也不会把一轮拖成几分钟。
-            val timed = withTimeoutOrNull(SUMMARY_DEADLINE_MS) {
-                val windowModel = windowProvider ?: aiProvider
-                val metadata = modelMetadataService.resolve(windowModel.providerId, inferProviderType(windowModel), windowModel.model)
-                val inputBudget = ModelContextPolicy.effectiveInputBudget(metadata)
-                // 估算必须按「实际发出去的投影」算：送模型前老的截图早被裁掉了，拿原始历史
-                // 里每张 4096 的图去估，会把压缩提前触发、把本来装得下的历史判成超预算。
-                // 视觉能力取 windowModel（消息真正发往的模型），不是压缩专用模型。
-                val sendsImages = metadata.supportsVision
-                val imageProjected = projectImagesForEstimate(messages, sendsImages)
-                val estimatedTokens = CompactionText.estimateRequest(systemPrompt, tools, imageProjected)
-                val currentTokens = currentInputTokens.takeIf { it > 0 } ?: estimatedTokens
-                val hardThresholdPercent = generalSettingsRepository.compactionThresholdPercent()
-                val threshold = (inputBudget * hardThresholdPercent / 100.0).toInt()
-                // 系统提示与工具定义压不掉，必须先扣掉再算目标：不扣的话小窗口模型
-                // （或窗口元数据落到兜底值时）目标会被它们吃满，摘要写出来照样过不了校验。
-                // 基准取「触发线」而不是「窗口」：压缩后整请求 = 固定开销 + 摘要 + 保留段，
-                // 只有把可压缩部分压到触发线以下并留出余量，才不会下一轮立刻又被触发。
-                val fixedOverhead = CompactionText.estimateRequest(systemPrompt, tools, emptyList())
-                val squeezableBudget = (threshold - fixedOverhead).coerceAtLeast(0)
-                val targetTokens = (squeezableBudget * COMPACTION_TARGET_PERCENT / 100.0).toInt()
-                val softThreshold = (inputBudget * generalSettingsRepository.softCompactionThresholdPercent() / 100.0).toInt()
-                val reachedHard = currentTokens >= threshold || currentTokens >= inputBudget
-                // 分级裁剪先试一遍：按成本从低到高逐级裁（清 reasoning → 落盘换引用 → 骨架化），够用就直接返回，
-                // 既不调模型、也不改写历史正文——旧消息的字节与上一轮一致，供应商的前缀缓存仍能命中。
-                if (!force && squeezableBudget > 0 && (reachedHard || currentTokens >= softThreshold)) {
-                    val ladderTarget = if (reachedHard) targetTokens else softThreshold
-                    val ladder = withContext(Dispatchers.IO) {
-                        trimPlanner.planTrim(messages, ladderTarget, sendsImages, systemPrompt, tools, ContextTrimPlanner.TRIM_KEEP_RECENT_ITERATIONS)
-                    }
-                    if (ladder.changed && ladder.after <= ladderTarget) {
-                        FileLogger.i(TAG, "分级裁剪顶替压缩：${ladder.before} → ${ladder.after} tokens（目标 $ladderTarget），${ladder.steps.joinToString(" ")}")
-                        return@withTimeoutOrNull CompactionResult(ladder.messages, compacted = true)
-                    }
-                    FileLogger.i(TAG, "分级裁剪收益不足：${ladder.before} → ${ladder.after} tokens（目标 $ladderTarget，${ladder.steps.joinToString(" ")}），继续摘要压缩")
-                }
-                if (!force && !reachedHard && currentTokens >= softThreshold) {
-                    val trimmed = withContext(Dispatchers.IO) {
-                        softTrimToolOutputs(messages, trimPlanner::storeOriginalToolOutput)
-                    }
-                    if (trimmed !== messages) {
-                        FileLogger.i(TAG, "上下文约 $currentTokens tokens 达软阈值 $softThreshold，已精简历史工具输出（未调用摘要模型）")
-                        return@withTimeoutOrNull CompactionResult(trimmed, compacted = true)
-                    }
-                    return@withTimeoutOrNull unchanged
-                }
-                if (!force && !reachedHard) return@withTimeoutOrNull unchanged
-                yield()
-                // 固定开销把可压缩空间吃干净了就没什么可压的：直接给可操作原因，
-                // 不调摘要模型，也不把这份历史记进失败名单（关掉工具后还能重试）。
-                if (squeezableBudget <= 0) {
-                    onEvent(AgentEvent.CompactionFailed(OVERHEAD_REASON))
-                    return@withTimeoutOrNull unchanged
-                }
-                // 摘要正文也占目标，但预留只能是小份额：给多了会把 tail 挤到装不下「最近的大批次」，
-                // 反而让本来能成功的压缩判定失败（successfulSummaryFitsTargetAndKeepsLargeLatestBatch 盯的就是它）。
-                val summaryReserve = minOf(SUMMARY_OUTPUT_RESERVE_TOKENS, targetTokens / 10)
-                val tailBudget = (targetTokens - summaryReserve).coerceAtLeast(0)
-                var splitIndex = CompactionText.selectTailStartIndex(imageProjected, inputBudget)
-                if (force && splitIndex <= 0) splitIndex = messages.lastIndex
-                splitIndex = CompactionText.adjustSplitIndex(messages, splitIndex)
-                if (splitIndex <= 0) return@withTimeoutOrNull unchanged
-                // 保留段装不下时不要把整份历史判死：先把其中已落盘的超长工具输出折成引用
-                // （原件在盘上，模型能 readFile 取回），仍装不下再把切分点往后推、多交给摘要。
-                // 未配对的工具调用批次是硬边界，越过会让 tail 出现没有对应调用的工具结果。
-                var tail = messages.drop(splitIndex)
-                fun tailOverBudget() = CompactionText.tokensOf(projectImagesForEstimate(tail, sendsImages)) >= tailBudget
-                if (tailOverBudget()) {
-                    // 保留段内部也要裁：长任务里保留段本身就是整个任务，只往外推切分点永远压不到预算内。
-                    val trimmedTail = withContext(Dispatchers.IO) {
-                        trimPlanner.planTrim(tail, tailBudget, sendsImages, "", emptyList(), ContextTrimPlanner.TRIM_KEEP_RECENT_IN_TAIL)
-                    }
-                    if (trimmedTail.changed && trimmedTail.after < trimmedTail.before) {
-                        FileLogger.i(TAG, "保留段内部分级裁剪：${trimmedTail.before} → ${trimmedTail.after} tokens（预算 $tailBudget），${trimmedTail.steps.joinToString(" ")}")
-                        tail = trimmedTail.messages
-                    }
-                }
-                if (tailOverBudget()) {
-                    val fitted = CompactionText.fitSplitIndex(imageProjected, splitIndex,
-                        CompactionText.unmatchedToolBatchStart(messages), tailBudget)
-                    if (fitted > splitIndex) {
-                        splitIndex = CompactionText.adjustSplitIndex(messages, fitted)
-                        if (splitIndex <= 0) return@withTimeoutOrNull unchanged
-                        tail = messages.drop(splitIndex)
-                    }
-                    tail = withContext(Dispatchers.IO) { foldStoredToolResults(tail, keepRecent = 0) }
-                }
-                val head = messages.take(splitIndex)
-                val material = removeCompactionPairs(head)
-                if (material.isEmpty()) return@withTimeoutOrNull unchanged
-                val materialKey = materialFingerprint(sessionId, aiProvider, head)
-                progress.materialKey = materialKey
-                // 手动 /compress 与溢出兜底都走 force：材料没变但供应商/模型可能刚换过（issue #23），
-                // 允许它们绕开失败名单直接再试一次，而不是一律「本轮不再尝试」。
-                check(force || !isBlacklisted(materialKey, sessionId)) { ALREADY_FAILED_MESSAGE }
-                check(CompactionText.tokensOf(projectImagesForEstimate(tail, sendsImages)) < tailBudget) {
-                    "Recent task material exceeds the retained budget"
-                }
-                val headIds = head.map { it.id }.filter { it.isNotBlank() }.distinct()
-                val anchorTs = if (sessionId != null) {
-                    check(headIds.isNotEmpty() && head.all { it.id.isNotBlank() }) { "History has no stable persistence IDs" }
-                    val entities = agentMessageDao.getMessagesBySessionOnce(sessionId)
-                    val persistedIds = entities.mapTo(HashSet()) { it.id }
-                    check(headIds.all { it in persistedIds }) { "History persistence is not complete yet" }
-                    val tailIds = tail.map { it.id }.toSet()
-                    val timestamp = entities.filter { it.id in tailIds }.minOfOrNull { it.timestamp }
-                    check(timestamp != null && timestamp > Long.MIN_VALUE + 2) { "Retained history has no persisted timestamp anchor" }
-                    timestamp
-                } else null
-
-                val plan = CompactionPlan(messages, inputBudget, estimatedTokens, currentTokens, head, material, tail,
-                    headIds, anchorTs, sendsImages, systemPrompt, tools, materialKey)
-                compactWithFallbacks(plan, aiProvider, sessionId, force, windowProvider, progress, onEvent)
+            return deadline.total {
+                val plan = deadline.prepare {
+                    preparePlan(messages, aiProvider, sessionId, force,
+                        request.copy(configurationKey = request.configurationKey + ":${deadline.timeoutMs}"), trimPlanner, progress)
+                } ?: return@total progress.localResult ?: unchanged
+                compactWithFallbacks(plan, aiProvider, sessionId, force, deadline, progress, onEvent)
             }
-            return timed ?: throw IllegalStateException("Summary timed out after ${SUMMARY_DEADLINE_MS / 1000}s")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            // 已提交是持久边界；附属记忆或期限收尾失败不能再报告“保留原历史”。
+            progress.committed?.let { return it }
+            if (e is StaleCompaction && sessionId != null) {
+                onEvent(AgentEvent.CompactionFailed("Compaction sources changed; the generated summary was discarded.", "sources_changed"))
+                return CompactionResult(messagePersistenceUseCase.buildHistory(sessionId, com.aharou.feature.agent.domain.session.SessionUseCase.PENDING_TOOL_MARKER), CompactionOutcome.Stale)
+            }
+            val local = progress.localResult
+            if (local?.changed == true && request.estimate(local.messages) < request.inputBudget) return local
             val reason = friendlyReason(e)
-            // 已在降级链里记过的、以及「刚失败过」的重复报告都不再覆写：后者会把确定性失败的
-            // 长窗口改写成短窗口，反而让这段历史被反复重试。
-            if (!progress.recorded && reason != ALREADY_FAILED_REASON) recordFailure(progress.materialKey, reason, sessionId)
-            FileLogger.e(TAG, "压缩上下文失败（已尝试：${progress.attemptsText()}），保留原历史", e)
-            onEvent(AgentEvent.CompactionFailed(reason + progress.describeAttempts()))
-            return unchanged
+            if (!progress.recorded && reason != ALREADY_FAILED_REASON) recordFailure(progress.materialKey, reason)
+            FileLogger.w(TAG, "Compaction failed: type=${e.javaClass.simpleName} attempts=${progress.attempts.size}")
+            val code = when {
+                reason == TIMEOUT_REASON -> "timeout"
+                e.message.orEmpty().contains("archive", true) || e is java.io.FileNotFoundException -> "archive_unavailable"
+                reason.startsWith("Compaction material") -> "material_incomplete"
+                reason.startsWith("Compaction failed (") -> "internal_error"
+                else -> null
+            }
+            onEvent(AgentEvent.CompactionFailed(reason + progress.describeAttempts(), code))
+            return CompactionResult(messages, CompactionOutcome.Failed(reason))
         } finally {
-            if (progress.summaryStarted) onEvent(AgentEvent.CompactionFinished)
+            if (progress.summaryStarted && currentCoroutineContext().isActive) onEvent(AgentEvent.CompactionFinished)
         }
+    }
+
+    private suspend fun preparePlan(
+        messages: List<AgentMessage>, provider: AIProvider, sessionId: String?, force: Boolean,
+        request: CompactionRequest, trimPlanner: ContextTrimPlanner, progress: CompactionProgress
+    ): CompactionPlan? {
+        request.ensureRunning()
+        val estimatedTokens = request.estimate(messages)
+        val currentTokens = request.currentInputTokens.takeIf { it > 0 } ?: estimatedTokens
+        val hardPercent = generalSettingsRepository.compactionThresholdPercent()
+        val softPercent = generalSettingsRepository.softCompactionThresholdPercent()
+        val threshold = (request.inputBudget.toLong() * hardPercent / 100).toInt()
+        val softThreshold = (request.inputBudget.toLong() * softPercent / 100).toInt()
+        val fixed = request.estimate(emptyList())
+        val target = ((threshold - fixed).coerceAtLeast(0).toLong() * COMPACTION_TARGET_PERCENT / 100).toInt()
+        val reachedHard = currentTokens >= threshold
+        progress.localResult = CompactionResult(messages, CompactionOutcome.Unchanged)
+        if (!force && currentTokens < minOf(threshold, softThreshold)) return null
+        check(target > 0) { OVERHEAD_REASON }
+
+        // 每次从有效原历史确定性重建；临时结果不写 isCompacted，也不当作下一轮的原始材料。
+        val local = localContextProjection(messages, request, trimPlanner, hardPercent, softPercent)
+        if (request.estimate(local) < estimatedTokens) progress.localResult = CompactionResult(local, CompactionOutcome.Trimmed, history = messages)
+        if (!force && (!reachedHard || (local !== messages && request.estimate(local) < threshold))) return null
+        yield()
+        val summaryReserve = minOf(SUMMARY_OUTPUT_RESERVE_TOKENS, target / 10)
+        val tailBudget = (target - summaryReserve).coerceAtLeast(0)
+        val projected = request.projection.project(messages)
+        val projectedSplit = CompactionText.selectTailStartIndex(projected, request.inputBudget)
+        val splitId = projected.getOrNull(projectedSplit)?.id
+        var split = messages.indexOfFirst { it.id == splitId }.coerceAtLeast(0)
+        if (force && split <= 0) split = messages.lastIndex
+        split = CompactionText.adjustSplitIndex(messages, split)
+        if (split <= 0) return null
+        var tail = messages.drop(split)
+        fun measureTail(list: List<AgentMessage>) = request.estimate(list) - fixed
+        if (measureTail(tail) >= tailBudget) {
+            tail = withContext(Dispatchers.IO) {
+                trimPlanner.planTrim(tail, tailBudget, true, "", emptyList(),
+                    ContextTrimPlanner.TRIM_KEEP_RECENT_IN_TAIL, ::measureTail).messages
+            }
+        }
+        val hard = CompactionText.unmatchedToolBatchStart(messages)
+        while (measureTail(tail) >= tailBudget && split < minOf(hard, messages.lastIndex)) {
+            val next = (split + 1..minOf(hard, messages.lastIndex)).firstOrNull {
+                CompactionText.adjustSplitIndex(messages, it) == it
+            } ?: break
+            split = next
+            tail = messages.drop(split)
+        }
+        var head = messages.take(split)
+        var material = removeCompactionPairs(head)
+        if (material.isEmpty()) return null
+        val configured = request.copy(configurationKey = request.configurationKey + ":$hardPercent:$softPercent")
+        val key = CompactionCooldown.fingerprint(sessionId, provider, head, configured)
+        progress.materialKey = key
+        check(measureTail(tail) < tailBudget) { "Recent task material exceeds the retained budget" }
+        val syntheticMarkers = messages.map { com.aharou.feature.agent.domain.model.contextSummaryMarkerId(it.id) }.toSet()
+        val ids = head.map { it.id }.filter { it.isNotBlank() && it !in syntheticMarkers }.distinct()
+        val snapshot = if (sessionId != null) {
+            check(ids.isNotEmpty() && head.all { it.id.isNotBlank() }) { "History has no stable persistence IDs" }
+            messagePersistenceUseCase.captureCompaction(sessionId, ids, tail.first { it.id !in syntheticMarkers }.id)
+                ?: error("History persistence is not complete yet")
+        } else null
+        val anchor = snapshot?.let { captured -> captured.rows.firstOrNull { it.id == captured.anchorId }?.timestamp }
+        if (snapshot != null) {
+            check(anchor != null && anchor > Long.MIN_VALUE + 2) { "Retained history has no persisted timestamp anchor" }
+            val canonical = messagePersistenceUseCase.compactionHistory(snapshot)
+            if (!canonical.map { it.id }.containsAll(ids)) throw StaleCompaction()
+            head = canonical
+            material = removeCompactionPairs(head)
+        }
+        return CompactionPlan(messages, configured, estimatedTokens, currentTokens, head, messages.drop(split), material,
+            ids, anchor, requireNotNull(progress.localResult), trimPlanner, hardPercent, softPercent, snapshot)
     }
 
     /**
@@ -478,43 +394,63 @@ class ContextCompactor @Inject constructor(
         aiProvider: AIProvider,
         sessionId: String?,
         force: Boolean,
-        windowProvider: AIProvider?,
+        deadline: CompactionDeadline,
         progress: CompactionProgress,
         onEvent: suspend (AgentEvent) -> Unit
     ): CompactionResult {
         val levels = mutableListOf(aiProvider)
-        val chat = windowProvider
-        // 两级是同一个实例时不必重复跑：同一份材料、同一模型，再试一次结果不变。
-        if (chat != null && (chat.providerId != aiProvider.providerId || chat.model != aiProvider.model)) levels += chat
+        val chat = plan.request.provider
+        if (chat.providerId != aiProvider.providerId || chat.model != aiProvider.model) levels += chat
         levels.forEachIndexed { index, provider ->
+            plan.request.ensureRunning()
             val label = if (index == 0) "压缩模型" else "聊天模型"
-            val key = if (index == 0) plan.materialKey else materialFingerprint(sessionId, provider, plan.head)
-            // 第一级的失败名单在规划阶段已查过；后面几级各查自己那份指纹（指纹含模型，换模型就是另一份材料）。
-            if (index > 0 && !force && isBlacklisted(key, sessionId)) {
-                FileLogger.i(TAG, "压缩降级：$label 在这份材料上刚失败过，跳过")
-                return@forEachIndexed
-            }
-            progress.summaryStarted = true
-            progress.attempts += label
-            onEvent(AgentEvent.CompactionStarted(plan.currentTokens))
+            var key = CompactionCooldown.fingerprint(sessionId, provider, plan.head, plan.request)
+            var skipped = false
             try {
-                // 摘要压完不比原来小：不是失败，静默保留原历史，换模型重写一遍也没收益。
-                val prepared = summarizePlan(plan, provider, sessionId)
-                    ?: return CompactionResult(plan.messages, compacted = false)
-                return commitPreparation(prepared, sessionId)
+                val prepared = deadline.model(levels.size - index) {
+                    val metadata = modelMetadataService.resolve(provider.providerId, inferProviderType(provider), provider.model)
+                    key = CompactionCooldown.fingerprint(sessionId, provider, plan.head, plan.request, metadata)
+                    if (!force && cooldown.contains(key)) {
+                        skipped = true
+                        return@model null
+                    }
+                    if (!progress.summaryStarted) {
+                        progress.summaryStarted = true
+                        onEvent(AgentEvent.CompactionStarted(plan.currentTokens))
+                    }
+                    progress.attempts += label
+                    summarizePlan(plan, provider, sessionId, metadata)
+                }
+                if (skipped) return@forEachIndexed
+                // 没有收益时保留有效投影，不把它当成摘要提交。
+                if (prepared == null) return plan.localResult
+                plan.request.ensureRunning()
+                val result = commitPreparation(prepared, sessionId)
+                progress.committed = result
+                val latest = if (sessionId == null) result else {
+                    val history = messagePersistenceUseCase.historyAfterCompaction(requireNotNull(plan.snapshot), plan.historyTail)
+                    result.copy(messages = localContextProjection(history, plan.request, plan.trimPlanner, plan.hardPercent, plan.softPercent), history = history)
+                }
+                progress.committed = latest
+                recordCompactionDone(memoryDigestWriter, prepared.blockCount, prepared.tokens, prepared.summary, sessionId)
+                return latest
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (e is StaleCompaction) throw e
+                progress.committed?.let { return it }
                 val reason = friendlyReason(e)
-                recordFailure(key, reason, sessionId)
+                recordFailure(key, reason)
                 progress.materialKey = key
                 progress.recorded = true
                 progress.lastError = e
-                FileLogger.w(TAG, "压缩降级：$label 失败（$reason），继续下一级", e)
+                FileLogger.w(TAG, "Compaction fallback: level=$index type=${e.javaClass.simpleName}")
             }
         }
+        plan.request.ensureRunning()
+        if (progress.attempts.isEmpty() && progress.lastError == null) return plan.localResult
         progress.attempts += FORCED_TRIM_LABEL
-        forceTrim(plan)?.let { return it }
+        if (plan.localResult.changed && plan.request.estimate(plan.localResult.messages) < plan.request.inputBudget) return plan.localResult
         // 每一级都轮不上（都在失败名单里）：沿用「本轮不再重复尝试」的说法。
         throw progress.lastError ?: IllegalStateException(ALREADY_FAILED_MESSAGE)
     }
@@ -525,11 +461,11 @@ class ContextCompactor @Inject constructor(
     private suspend fun summarizePlan(
         plan: CompactionPlan,
         provider: AIProvider,
-        sessionId: String?
+        sessionId: String?,
+        summaryMetadata: com.aharou.feature.settings.domain.model.ModelMetadata
     ): PreparedCompaction? {
         val originalOutputLimit = provider.maxOutputTokens
         try {
-            val summaryMetadata = modelMetadataService.resolve(provider.providerId, inferProviderType(provider), provider.model)
             val summaryContext = summaryMetadata.contextTokens.takeIf { it > 0 } ?: ModelContextPolicy.DEFAULT_CONTEXT_TOKENS
             val outputLimit = minOf(
                 4_096,
@@ -540,29 +476,24 @@ class ContextCompactor @Inject constructor(
             provider.maxOutputTokens = outputLimit
             // 分块只分配预算的一部分（见 SUMMARY_BUDGET_PERCENT）：本地估算对代码、JSON 这类
             // 密集 ASCII 内容偏低，按全额切满一块会让摘要请求实际超出模型窗口被上游拒掉。
-            val summaryBudget = minOf(
-                ModelContextPolicy.effectiveInputBudget(summaryMetadata),
-                summaryContext - outputLimit
-            ) * SUMMARY_BUDGET_PERCENT / 100
+            val summaryBudget = (provider.inputBudget(summaryMetadata, null).toLong() * SUMMARY_BUDGET_PERCENT / 100).toInt()
             val prompt = systemPromptProvider.resolvePrompt("agent/compact-summary.md").replace(LEADING_COMMENT, "")
             // 复用主对话的 system + 工具：与主请求逐字节一致才可能命中供应商的前缀缓存，
             // 否则每次压缩都是全额计费。前缀占掉摘要预算太多时（主提示很长、压缩专用模型窗口又小）
             // 退回独立短 system + 无工具：不然每块材料被挤得很小，块数撞上 MAX_SUMMARY_BLOCKS 直接失败。
-            // 调用方判断不能复用（压缩模型换了 provider/model）时会传空前缀，这里按「没有主前缀」退回独立短 system。
-            val reusedPrefixTokens = CompactionText.estimateRequest(plan.systemPrompt, plan.tools, emptyList())
-            val reuseMainPrefix = plan.systemPrompt.isNotBlank() && reusedPrefixTokens < summaryBudget * MAX_REUSED_PREFIX_PERCENT / 100
-            val requestSystemPrompt: String = if (reuseMainPrefix) plan.systemPrompt else COMPACTION_DIRECTIVE
-            val requestTools: List<AgentTool> = if (reuseMainPrefix) plan.tools else emptyList()
+            val reusedPrefixTokens = plan.request.estimate(emptyList())
+            val reuseMainPrefix = plan.request.canReusePrefix(provider) && plan.request.systemPrompt.isNotBlank() &&
+                reusedPrefixTokens < summaryBudget.toLong() * MAX_REUSED_PREFIX_PERCENT / 100
+            val requestSystemPrompt = if (reuseMainPrefix) plan.request.systemPrompt else COMPACTION_DIRECTIVE
+            val requestTools = if (reuseMainPrefix) plan.request.tools else emptyList()
             val prefixTokens = if (reuseMainPrefix) reusedPrefixTokens else CompactionText.tokens(COMPACTION_DIRECTIVE)
-            if (!reuseMainPrefix && plan.systemPrompt.isNotBlank()) {
-                FileLogger.i(TAG, "复用主对话前缀约 $reusedPrefixTokens tokens，超过摘要预算 $summaryBudget 的 " +
-                    "$MAX_REUSED_PREFIX_PERCENT%，本轮改用独立短提示（放弃前缀缓存）")
-            }
+            FileLogger.i(TAG, "Compaction prefix: reused=$reuseMainPrefix prefixTokens=$prefixTokens inputBudget=$summaryBudget")
             var summary = extractPreviousSummary(plan.head)
             val cursor = CompactionText.Cursor(CompactionText.units(plan.material))
             var block = 0
             while (!cursor.finished) {
                 yield()
+                plan.request.ensureRunning()
                 check(block < MAX_SUMMARY_BLOCKS) { "History exceeds the $MAX_SUMMARY_BLOCKS summary block limit" }
                 // 压缩指令紧随材料追加在最后一条 user 消息末尾，不改 system：历史材料是不可信内容，
                 // 指令贴着材料放才管得住它里面的注入。
@@ -578,15 +509,20 @@ class ContextCompactor @Inject constructor(
                 summary = summarize(provider, sessionId, requestSystemPrompt, requestTools, request, summaryContext, outputLimit)
             }
             yield()
+            plan.request.ensureRunning()
             check(!summary.isNullOrBlank()) { "Summary is empty" }
             val markerId = UUID.randomUUID().toString()
             val summaryId = UUID.randomUUID().toString()
             val compacted = listOf(
                 AgentMessage.UserMessage(id = markerId, content = CONTEXT_COMPACTION_MARKER),
                 AgentMessage.AssistantMessage(id = summaryId, content = summary)
-            ) + plan.tail
-            val compactedTokens = CompactionText.estimateRequest(plan.systemPrompt, plan.tools,
-                projectImagesForEstimate(compacted, plan.sendsImages))
+            ) + plan.historyTail
+            // 提交后从库重建的是原始尾部，必须验证它经过同一投影后的容量，不能只验证一次性裁剪副本。
+            val projected = localContextProjection(compacted, plan.request, plan.trimPlanner, plan.hardPercent, plan.softPercent)
+            val compactedTokens = plan.request.estimate(projected)
+            check(compactedTokens < plan.request.inputBudget) {
+                "Summary and retained history do not fit the main model input budget"
+            }
             // 摘要由模型生成，长度不受控：短历史里摘要可能比被替换的原消息更长，压缩没有收益。
             if (compactedTokens >= plan.estimatedTokens) {
                 FileLogger.i(TAG, "压缩未缩减 token（${plan.estimatedTokens} → $compactedTokens），保留原历史")
@@ -594,16 +530,11 @@ class ContextCompactor @Inject constructor(
             }
             // 收益判断：装得进预算但只释放几个百分点时，改写历史换来的只是模型调用与一次前缀缓存作废。
             val gain = plan.estimatedTokens - compactedTokens
-            if (compactedTokens <= plan.inputBudget && gain * 100 < plan.estimatedTokens * MIN_GAIN_PERCENT) {
+            if (compactedTokens < plan.request.inputBudget && gain.toLong() * 100 < plan.estimatedTokens.toLong() * MIN_GAIN_PERCENT) {
                 FileLogger.i(TAG, "压缩收益不足，跳过压缩：${plan.estimatedTokens} → $compactedTokens tokens（只释放 $gain，低于 $MIN_GAIN_PERCENT%），保留原历史")
                 return null
             }
-            // 落库门槛只看「装不装得进输入预算」：targetTokens 是留给保留段用的额度，
-            // 拿来当门槛会让固定开销大的窗口恒不成立（128k 窗口 + 约 5 万固定开销就是那种情形）。
-            check(compactedTokens <= plan.inputBudget) {
-                "Summary and retained history do not fit the main model input budget"
-            }
-            return PreparedCompaction(compacted, plan.headIds, markerId, summaryId, summary, plan.anchorTs, block, compactedTokens)
+            return PreparedCompaction(projected, plan.headIds, markerId, summaryId, summary, plan.anchorTs, block, compactedTokens, compacted, plan.snapshot)
         } finally {
             provider.maxOutputTokens = originalOutputLimit
         }
@@ -613,37 +544,16 @@ class ContextCompactor @Inject constructor(
     private suspend fun commitPreparation(prepared: PreparedCompaction, sessionId: String?): CompactionResult {
         currentCoroutineContext().ensureActive()
         if (sessionId != null) {
-            agentMessageDao.commitCompaction(
-                sessionId = sessionId,
-                headIds = prepared.headIds,
-                messages = listOf(
+            val pair = listOf(
                     AgentMessageEntity(id = prepared.markerId, sessionId = sessionId, role = MessageRole.USER.name,
                         content = CONTEXT_COMPACTION_MARKER, timestamp = requireNotNull(prepared.anchorTs) - 2, isCompactionMarker = true),
                     AgentMessageEntity(id = prepared.summaryId, sessionId = sessionId, role = MessageRole.ASSISTANT.name,
                         content = prepared.summary, timestamp = requireNotNull(prepared.anchorTs) - 1, isContextSummary = true)
-                ),
-                summaryId = prepared.summaryId
-            )
-            messagePersistenceUseCase.invalidateHistory(sessionId)
+                )
+            if (!messagePersistenceUseCase.commitCompaction(requireNotNull(prepared.snapshot), pair)) throw StaleCompaction()
+            return CompactionResult(prepared.messages, CompactionOutcome.Summary(prepared.summaryId, true), history = prepared.history)
         }
-        recordCompactionDone(memoryDigestWriter, prepared.blockCount, prepared.tokens, prepared.summary, sessionId)
-        return CompactionResult(prepared.messages, compacted = true)
-    }
-
-    /**
-     * 第三级降级：不调模型。早轮次的长工具输出折成「原文在盘上，用 readFile 取回」的引用，图片只留最新一张，
-     * 压进输入预算就直接用——摘要模型挂了也不至于整轮跑不下去。压不下或没可精简内容返回 null（不拉黑）。
-     */
-    private suspend fun forceTrim(plan: CompactionPlan): CompactionResult? {
-        val trimmed = withContext(Dispatchers.IO) {
-            keepNewestImages(softTrimToolOutputs(plan.messages, trimPlanner::storeOriginalToolOutput), FORCED_TRIM_IMAGES)
-        }
-        if (trimmed === plan.messages) return null
-        val tokens = CompactionText.estimateRequest(plan.systemPrompt, plan.tools,
-            projectImagesForEstimate(trimmed, plan.sendsImages))
-        if (tokens >= plan.estimatedTokens || tokens > plan.inputBudget) return null
-        FileLogger.i(TAG, "压缩降级：$FORCED_TRIM_LABEL 成功，${plan.estimatedTokens} → $tokens tokens")
-        return CompactionResult(trimmed, compacted = true)
+        return CompactionResult(prepared.messages, CompactionOutcome.Summary(prepared.summaryId, false), history = prepared.history)
     }
 
     /**
@@ -670,7 +580,8 @@ class ContextCompactor @Inject constructor(
         if (!looksOutputStarved(first)) throw IllegalStateException(firstFailure)
 
         // 上限由调用方明确传下来（它刚设过），不去回读 provider 的属性：回读在多轮里可能已被别人改过。
-        val room = (contextLimit - first.inputTokens).coerceAtLeast(outputLimit)
+        val measuredInput = maxOf(first.inputTokens, CompactionText.estimateRequest(systemPrompt, tools, messages))
+        val room = (contextLimit - measuredInput).coerceAtLeast(0)
         val retryLimit = minOf(outputLimit * 2, SUMMARY_RETRY_MAX_OUTPUT_TOKENS, room)
         if (retryLimit <= outputLimit) throw IllegalStateException(firstFailure)
         FileLogger.w(
@@ -713,21 +624,23 @@ class ContextCompactor @Inject constructor(
         try {
             // 摘要请求同样会把对话正文发给供应商，脱敏开着就走一遍掩码与回填
             val masker = outboundMaskerOrNull(generalSettingsRepository.privacyMaskingEnabled())
-            val result = provider.complete(
-                systemPrompt = systemPrompt,
-                messages = messages.maskIfNeeded(masker),
-                tools = tools
-            ).let { if (masker == null) it else it.restoredFromOutbound(masker) }
+            val outbound = messages.maskIfNeeded(masker)
+            val metadata = modelMetadataService.resolve(provider.providerId, inferProviderType(provider), provider.model)
+            check(CompactionText.estimateRequest(systemPrompt, tools, outbound) < provider.inputBudget(metadata, null)) {
+                "Summary block exceeds the input budget"
+            }
+            val result = provider.complete(systemPrompt = systemPrompt, messages = outbound, tools = tools)
+                .let { if (masker == null) it else it.restoredFromOutbound(masker) }
             response = result
             error = summarizeFailure(result)
             return result
         } catch (e: Exception) {
-            error = e.message ?: e.javaClass.simpleName
+            error = if (e is CancellationException) "cancelled" else friendlyReason(e)
             throw e
         } finally {
             com.aharou.core.util.runCancellationSafeTail {
                 try {
-                    llmCallRecordDao.insert(LlmCallRecordEntity(
+                    withTimeoutOrNull(1_000L) { llmCallRecordDao.insert(LlmCallRecordEntity(
                         sessionId = sessionId,
                         providerId = provider.providerId.ifBlank { null },
                         model = provider.model,
@@ -742,13 +655,15 @@ class ContextCompactor @Inject constructor(
                         errorMessage = error,
                         stopReason = response?.stopReason,
                         createdAt = startWall
-                    ))
+                    )) }
                 } catch (e: Exception) {
                     FileLogger.e(TAG, "记录压缩调用统计失败", e)
                 }
             }
         }
     }
+
+    private class StaleCompaction : IllegalStateException("Compaction sources changed")
 
     private fun inferProviderType(provider: AIProvider): ProviderType = when {
         "Anthropic" in provider::class.simpleName.orEmpty() -> ProviderType.ANTHROPIC

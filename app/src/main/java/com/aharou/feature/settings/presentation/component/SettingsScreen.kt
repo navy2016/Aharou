@@ -995,6 +995,8 @@ fun SettingsScreen(
                     onSetFirstByteTimeoutSec = { viewModel.setFirstByteTimeoutSec(it) },
                     streamIdleTimeoutSec = streamIdleTimeoutSec,
                     onSetStreamIdleTimeoutSec = { viewModel.setStreamIdleTimeoutSec(it) },
+                    compactionTimeoutSec = viewModel.compactionTimeoutSec.collectAsStateWithLifecycle().value,
+                    onSetCompactionTimeoutSec = viewModel::setCompactionTimeoutSec,
                     maxNetworkRetries = maxNetworkRetries,
                     onSetMaxNetworkRetries = { viewModel.setMaxNetworkRetries(it) },
                     enterToSend = enterToSend,
@@ -1008,8 +1010,7 @@ fun SettingsScreen(
                     deleteExternalWorkspaceSessions = deleteExternalWorkspaceSessions,
                     onToggleDeleteExternalWorkspaceSessions = { viewModel.setDeleteExternalWorkspaceSessions(it) },
                     contextTrimRounds = contextTrimRounds,
-                    onSetContextTrimRounds = { viewModel.setContextTrimRounds(it) }
-                )
+                    onSetContextTrimRounds = viewModel::setContextTrimRounds)
                 SettingsSection.AccountCenter -> com.aharou.feature.account.presentation.AccountCenterScreen()
                 SettingsSection.AssistantDigital -> AssistantDigitalScreen()
                 SettingsSection.Providers -> ProvidersSection(

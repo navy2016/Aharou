@@ -72,6 +72,7 @@ class BackupRestoreSettings @Inject constructor(
             "max_network_retries" to meta.maxNetworkRetries.coerceAtLeast(0),
             "enter_to_send" to meta.enterToSend,
             "compaction_threshold_percent" to meta.compactionThresholdPercent.coerceIn(1, 100),
+            "compaction_timeout_sec" to meta.compactionTimeoutSec.coerceAtLeast(0),
             "soft_compaction_threshold_percent" to meta.softCompactionThresholdPercent.coerceIn(1, 100),
             "sendfile_max_size_mb" to meta.sendFileMaxSizeMb.coerceAtLeast(1),
             "delete_external_workspace_sessions" to meta.deleteExternalWorkspaceSessions

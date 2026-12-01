@@ -1,6 +1,7 @@
 package com.aharou.feature.backup.domain
 
 import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -13,6 +14,19 @@ class BackupMetadataTest {
 
     private fun decode(text: String): BackupMetadata =
         json.decodeFromString(BackupMetadata.serializer(), text)
+
+    @Test fun compactionDeadlineSurvivesBothBackupFormatsIncludingUnlimited() {
+        for (seconds in listOf(0, 120, 600)) {
+            val metadata = BackupSnapshot(schemaVersion = 82, createdAt = 0, compactionTimeoutSec = seconds).toMetadata()
+            assertEquals(seconds, decode(json.encodeToString(BackupMetadata.serializer(), metadata)).compactionTimeoutSec)
+        }
+    }
+
+    @Test fun legacyBackupUsesDefaultCompactionDeadline() {
+        assertEquals(120, decode("""{"schemaVersion":82,"createdAt":0}""").compactionTimeoutSec)
+        val snapshot = json.decodeFromString(BackupSnapshot.serializer(), """{"schemaVersion":82,"createdAt":0}""")
+        assertEquals(120, snapshot.toMetadata().compactionTimeoutSec)
+    }
 
     /** 单会话导出的元数据不含应用设置，恢复时不应改动本机设置。 */
     @Test

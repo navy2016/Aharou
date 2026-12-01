@@ -66,6 +66,8 @@ class TerminalTab(
      */
     val workspacePath: String? = null,
     val client: com.termux.terminal.TerminalSessionClient? = null,
+    val executionId: String? = null,
+    val sshIdentity: String? = null,
     runState: RunState
 ) {
     var title: String = title
@@ -95,7 +97,9 @@ data class TabInfo(
     val running: Boolean,
     val command: String?,
     val workspacePath: String? = null,
-    val startedAt: Long = 0L
+    val startedAt: Long = 0L,
+    val executionId: String? = null,
+    val sshIdentity: String? = null
 )
 
 /** 终端标签 → 摘要（不携带 session/view 等运行时对象）。 */
@@ -106,8 +110,14 @@ fun TerminalTab.toTabInfo(): TabInfo = TabInfo(
     running = runState is RunState.Running,
     command = command,
     workspacePath = workspacePath,
-    startedAt = startedAt
+    startedAt = startedAt,
+    executionId = executionId,
+    sshIdentity = sshIdentity
 )
+
+fun TerminalTab.matchesExecution(binding: com.aharou.feature.agent.domain.execution.ExecutionBinding): Boolean =
+    workspacePath == binding.executionRoot && (binding.mode != "REMOTE_SSH" ||
+        (executionId == binding.id && sshIdentity == binding.sshIdentity))
 
 /**
  * 回合结束后能否自动关闭该标签：AI 创建 + 一次性任务（notify=true）+ 已无进程在跑，三条缺一不可。

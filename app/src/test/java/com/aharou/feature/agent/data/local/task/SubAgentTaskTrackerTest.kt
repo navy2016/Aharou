@@ -62,7 +62,8 @@ class SubAgentTaskTrackerTest {
     private val messages = mockk<AgentMessageDao>(relaxed = true)
     private val sessions = mockk<ChatSessionDao>()
     private val bus = SubAgentEventBus(MaxRunningSource { 5 }, CommunicationEnabledSource { true })
-    private val tracker = SubAgentTaskTracker(tasks, messages, bus, sessions)
+    private val executions = mockk<com.aharou.feature.agent.domain.execution.SessionExecutionRepository>(relaxed = true)
+    private val tracker = SubAgentTaskTracker(tasks, messages, bus, sessions, executions)
     private val child = ChatSessionEntity("sub", "title", 1, 1, parentId = "parent")
 
     @Before
@@ -76,6 +77,23 @@ class SubAgentTaskTrackerTest {
     @After
     fun teardown() {
         unmockkObject(FileLogger)
+    }
+
+    @Test
+    fun executionPreparationRecoveryCompletesBeforeAnyNewRun() = runTest {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        coEvery { executions.initialize() } coAnswers { entered.complete(Unit); release.await() }
+        tracker.start(backgroundScope)
+        val run = async { tracker.beginRun("sub", "parent") }
+        runCurrent()
+        assertTrue(entered.isCompleted)
+        assertFalse(run.isCompleted)
+        assertEquals(0, bus.activeCount)
+        release.complete(Unit)
+        runCurrent()
+        assertNotNull(run.await())
+        io.mockk.coVerify(exactly = 1) { executions.initialize() }
     }
 
     @Test
@@ -113,7 +131,7 @@ class SubAgentTaskTrackerTest {
         }
         coEvery { delayedTasks.getById("sub") } returns null
         coEvery { delayedTasks.insertIfAbsent(any()) } returns 1L
-        val delayed = SubAgentTaskTracker(delayedTasks, messages, bus, sessions)
+        val delayed = SubAgentTaskTracker(delayedTasks, messages, bus, sessions, executions)
         delayed.start(backgroundScope)
         val start = async { delayed.beginRun("sub", "parent") }
         runCurrent()
@@ -162,7 +180,7 @@ class SubAgentTaskTrackerTest {
         leases.register("other", setOf("app"))
         leases.register("sub", setOf("app/src"))
         val conflictBus = SubAgentEventBus(MaxRunningSource { 5 }, CommunicationEnabledSource { true }, leases)
-        val conflictTracker = SubAgentTaskTracker(tasks, messages, conflictBus, sessions)
+        val conflictTracker = SubAgentTaskTracker(tasks, messages, conflictBus, sessions, executions)
         conflictTracker.start(backgroundScope)
         runCurrent()
         val other = requireNotNull(conflictBus.beginRun("other", "parent", 1))
@@ -186,7 +204,7 @@ class SubAgentTaskTrackerTest {
     fun disablingAfterReservationRejectsLaunchAndReclaimsItsSlot() = runTest {
         var limit = 1
         val limitedBus = SubAgentEventBus(MaxRunningSource { limit }, CommunicationEnabledSource { true })
-        val limitedTracker = SubAgentTaskTracker(tasks, messages, limitedBus, sessions)
+        val limitedTracker = SubAgentTaskTracker(tasks, messages, limitedBus, sessions, executions)
         limitedTracker.start(backgroundScope)
         runCurrent()
         limitedBus.emit(SubAgentEvent("sub", "parent", SubAgentEventType.SPAWNED, "original"))

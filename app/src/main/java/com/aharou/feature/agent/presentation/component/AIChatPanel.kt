@@ -100,6 +100,8 @@ import com.aharou.feature.agent.presentation.AgentUIState
 import com.aharou.feature.agent.presentation.AIAgentViewModel
 import com.aharou.feature.agent.presentation.MessageRole
 import com.aharou.feature.agent.presentation.QueuedRequest
+import com.aharou.feature.agent.presentation.RewindMenuTarget
+import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.presentation.WorkflowStatus
 import com.aharou.feature.agent.presentation.REASONING_CONTENT_TYPE
 import com.aharou.feature.agent.presentation.hasVisibleContent
@@ -220,6 +222,8 @@ fun AIChatPanel(
     val pendingScroll by viewModel.pendingScrollMessage.collectAsStateWithLifecycle()
 
     val currentSessionId by viewModel.currentSessionId.collectAsStateWithLifecycle()
+    val executionState by viewModel.currentSessionExecution.collectAsStateWithLifecycle()
+    val revalidating by viewModel.revalidatingExecutions.collectAsStateWithLifecycle()
     // 软打断后 agentState 立即回到 Idle，但协程仍在后台跑当前这一步；长按强打断的入口要靠它保底。
     val activeAgentSessions by viewModel.activeAgentSessions.collectAsStateWithLifecycle()
     // 工具卡片入场调度：只排本次浏览期间新追加到尾部的 TOOL 消息，逐个错开淡入。
@@ -256,7 +260,7 @@ fun AIChatPanel(
     val pendingQuestion by viewModel.pendingUserQuestion.collectAsStateWithLifecycle()
     val currentTodoItems by viewModel.currentSessionTodoItems.collectAsStateWithLifecycle()
     val queuedRequests by viewModel.queuedRequests.collectAsStateWithLifecycle()
-    val targetRewindMessageId by viewModel.targetRewindMessageId.collectAsStateWithLifecycle()
+    val rewindTarget by viewModel.rewind.target.collectAsStateWithLifecycle()
     val providers = (settingsViewModel?.providers?.collectAsStateWithLifecycle()?.value ?: emptyList()).filter { it.isEnabled }
     val modelMetadata = settingsViewModel?.modelMetadata?.collectAsStateWithLifecycle()?.value.orEmpty()
     val sessionProviderModel by viewModel.currentSessionProviderModel.collectAsStateWithLifecycle()
@@ -1374,6 +1378,15 @@ fun AIChatPanel(
             Box(modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = floatingPanelAlpha }) {
                 StatusBanner(state = agentState, onRetry = { viewModel.retryLastFailedRequest() })
             }
+            val execution = executionState.second.takeIf { executionState.first == currentSessionId }
+            ExecutionPreparationBanner(execution, currentSessionId in revalidating) {
+                val owner = currentSessionId
+                if (owner != null && execution != null) viewModel.revalidateExecution(owner, execution.id)
+            }
+            val pipelines by viewModel.pipelineExecutions.collectAsState()
+            PipelineExecutionPanel(currentSessionId, pipelines, revalidating) { row ->
+                currentSessionId?.let { viewModel.revalidateExecution(it, row.executionId, row.sessionId) }
+            }
 
             // 退场动画期间 uploadingCount 已归零，直接读会淡出一个「正在上传 0 个文件」，
             // 与 StatusBanner 同样用非空记忆值兜住退场。
@@ -1551,16 +1564,10 @@ fun AIChatPanel(
                             settingsViewModel?.refreshProviderDashboard(it, context = context, force = true)
                         }
                     },
-                    tokenEstimated = contextUsages[currentSessionId]?.estimated ?: (sessionLastInputTokens <= 0 && currentSessionId != null),
+                    tokenEstimated = contextUsages[currentSessionId]?.estimated ?: true,
                     contextBreakdown = contextUsages[currentSessionId]?.breakdown,
-                    tokenProgress = run {
-                        val contextLimit = activeModelMetadata?.let {
-                            com.aharou.feature.settings.domain.model.ModelContextPolicy.effectiveInputBudget(it)
-                        } ?: 0
-                        val usage = contextUsages[currentSessionId]?.takeIf { sessionLastInputTokens > 0 || isBusy }
-                        if (contextLimit > 0) {
-                            (usage?.inputTokens ?: sessionLastInputTokens).toFloat() / contextLimit
-                        } else 0f
+                    tokenProgress = contextUsages[currentSessionId]?.let { usage ->
+                        if (usage.inputBudget > 0) usage.inputTokens.toFloat() / usage.inputBudget else null
                     },
                     isScrolling = listState.isScrollInProgress,
                     forceOpenModelSheet = onboardingStep == OnboardingStep.SIMULATE_CHOOSE_MODEL,
@@ -1651,71 +1658,47 @@ fun AIChatPanel(
                 )
             }
 
-            val rewindPreviewFiles by viewModel.rewindPreviewFiles.collectAsStateWithLifecycle()
-            val rewindUndoRecords by viewModel.rewindUndoRecords.collectAsStateWithLifecycle()
-            var showUndoTimeline by remember { mutableStateOf(false) }
-            // 涉及代码还原的选项先过一道确认：回退点对应哪一天、会动到几个文件，都得先看清楚。
-            var pendingCodeRewind by remember { mutableStateOf<RewindOption?>(null) }
+            val rewindUndoRecords by viewModel.rewind.records.collectAsStateWithLifecycle()
+            var timelineSession by remember(currentSessionId) { mutableStateOf<String?>(null) }
+            var pendingCodeRewind by remember(currentSessionId) { mutableStateOf<CodeRewindRequest?>(null) }
+            fun fillRewindDraft(sid: String, text: String, attachments: List<AgentAttachment>) {
+                if (viewModel.currentSessionId.value != sid) return
+                viewModel.updateInputDraft(text)
+                scope.launch {
+                    val pending = withContext(Dispatchers.IO) { attachments.map { it.toPendingAttachment() } }
+                    if (viewModel.currentSessionId.value == sid) viewModel.setPendingAttachments(pending)
+                }
+            }
 
-            targetRewindMessageId?.let { targetId ->
-                val targetMsg = messages.find { it.id == targetId }
+            rewindTarget?.takeIf { it.sessionId == currentSessionId }?.let { owner ->
+                val message = messages.find { it.id == owner.messageId } ?: return@let
                 RewindOptionsBottomSheet(
-                    promptSnippet = targetMsg?.content ?: "",
-                    undoRecordCount = rewindUndoRecords.size, checkpointId = targetId, loadDiff = { viewModel.previewRewindDiff(it) },
-                    onShowTimeline = { showUndoTimeline = true },
-                    onOptionSelected = { option ->
-                        if (option == RewindOption.RESTORE_CODE || option == RewindOption.RESTORE_CODE_AND_CONVERSATION) {
-                            pendingCodeRewind = option
+                    promptSnippet = message.content, target = owner, loadDiff = viewModel.rewind::preview,
+                    undoRecordCount = rewindUndoRecords.size, onShowTimeline = { timelineSession = owner.sessionId },
+                    onOptionSelected = { option, diff ->
+                        if (option.requiresCheckpoint) {
+                            if (diff != null) pendingCodeRewind = CodeRewindRequest(owner.sessionId, owner.messageId, message.timestamp, option, diff)
                         } else {
-                            viewModel.executeRewindOption(targetId, option) { text, attachments ->
-                                viewModel.updateInputDraft(text)
-                                scope.launch { viewModel.setPendingAttachments(withContext(Dispatchers.IO) { attachments.map { it.toPendingAttachment() } }) } // 附件要解码图片 + 重编码 + base64，不能压主线程
+                            viewModel.executeRewindOption(owner, option, undoId = rewindUndoRecords.firstOrNull()?.id) { text, files ->
+                                fillRewindDraft(owner.sessionId, text, files)
                             }
                         }
                     },
-                    onDismissRequest = { viewModel.dismissRewindMenu() }
+                    onDismissRequest = viewModel.rewind::dismissMenu
                 )
             }
-
-            pendingCodeRewind?.let { option ->
-                AlertDialog(
-                    onDismissRequest = { pendingCodeRewind = null },
-                    title = { Text(stringResource(R.string.checkpoint_confirm_rewind_title)) },
-                    text = {
-                        val targetTime = targetRewindMessageId
-                            ?.let { id -> messages.find { it.id == id }?.timestamp }
-                            ?: 0L
-                        Text(
-                            stringResource(
-                                R.string.checkpoint_confirm_rewind_body,
-                                formatRewindTime(targetTime),
-                                rewindPreviewFiles
-                            )
-                        )
-                    },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            val targetId = targetRewindMessageId
-                            pendingCodeRewind = null
-                            if (targetId != null) {
-                                viewModel.executeRewindOption(targetId, option) { text, attachments ->
-                                    viewModel.updateInputDraft(text)
-                                    scope.launch { viewModel.setPendingAttachments(withContext(Dispatchers.IO) { attachments.map { it.toPendingAttachment() } }) }
-                                }
-                            }
-                        }) { Text(stringResource(R.string.checkpoint_confirm_rewind_action)) }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { pendingCodeRewind = null }) {
-                            Text(stringResource(R.string.common_cancel))
-                        }
+            pendingCodeRewind?.takeIf { it.belongsTo(currentSessionId) }?.let { request ->
+                CodeRewindConfirmation(request, onDismiss = { pendingCodeRewind = null }) { confirmed ->
+                    pendingCodeRewind = null
+                    viewModel.executeRewindOption(RewindMenuTarget(confirmed.sessionId, confirmed.messageId), confirmed.option, confirmed.checkpointId) { text, files ->
+                        fillRewindDraft(confirmed.sessionId, text, files)
                     }
-                )
+                }
             }
 
-            if (showUndoTimeline) {
+            timelineSession?.takeIf { it == currentSessionId }?.let { sid ->
                 AlertDialog(
-                    onDismissRequest = { showUndoTimeline = false },
+                    onDismissRequest = { timelineSession = null },
                     title = { Text(stringResource(R.string.checkpoint_undo_timeline_title)) },
                     text = {
                         if (rewindUndoRecords.isEmpty()) {
@@ -1731,8 +1714,8 @@ fun AIChatPanel(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clickable {
-                                                showUndoTimeline = false
-                                                viewModel.undoRewind(record.id)
+                                                timelineSession = null
+                                                viewModel.undoRewind(sid, record.id)
                                             }
                                             .padding(vertical = Spacing.sm)
                                     ) {
@@ -1755,26 +1738,27 @@ fun AIChatPanel(
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = { showUndoTimeline = false }) {
+                        TextButton(onClick = { timelineSession = null }) {
                             Text(stringResource(R.string.common_cancel))
                         }
                     }
                 )
             }
 
-            val rewindConflicts by viewModel.rewindConflicts.collectAsStateWithLifecycle()
-            if (rewindConflicts.isNotEmpty()) {
+            val rewindNotice by viewModel.rewind.notice.collectAsStateWithLifecycle()
+            rewindNotice?.takeIf { it.sessionId == currentSessionId }?.result?.let { result ->
                 AlertDialog(
-                    onDismissRequest = { viewModel.dismissRewindConflicts() },
+                    onDismissRequest = viewModel.rewind::dismissNotice,
                     title = { Text(stringResource(R.string.checkpoint_conflict_title)) },
                     text = {
-                        Text(
-                            stringResource(R.string.checkpoint_conflict_message, rewindConflicts.size) +
-                                "\n" + rewindConflicts.joinToString("\n")
-                        )
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            Text(stringResource(R.string.checkpoint_result_count, result.restoredCount))
+                            if (result.conflicts.isNotEmpty()) Text(stringResource(R.string.checkpoint_conflict_message, result.conflicts.size) + "\n" + result.conflicts.joinToString("\n"))
+                            if (result.failures.isNotEmpty()) Text(stringResource(R.string.checkpoint_failed_files, result.failures.size) + "\n" + result.failures.joinToString("\n"))
+                        }
                     },
                     confirmButton = {
-                        TextButton(onClick = { viewModel.dismissRewindConflicts() }) {
+                        TextButton(onClick = viewModel.rewind::dismissNotice) {
                             Text(stringResource(R.string.common_ok))
                         }
                     }

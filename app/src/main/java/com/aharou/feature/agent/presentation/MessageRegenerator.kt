@@ -29,7 +29,7 @@ class MessageRegenerator @Inject constructor(
             val all = messages.getMessagesBySessionOnce(sessionId)
             val user = regenerationUser(all, messageId) ?: return
             val restored = persistence.restore(user)
-            val oldTurn = all.filter { it.timestamp > user.timestamp && it.role != MessageRole.USER.name }
+            val oldTurn = all.filter { it.timestamp > user.timestamp && it.isAnswerMaterial() }
             val groupId = all.firstOrNull { it.id == messageId }?.variantGroupId
                 ?: oldTurn.firstNotNullOfOrNull { it.variantGroupId }
                 ?: oldTurn.firstOrNull { it.role == MessageRole.ASSISTANT.name }?.id
@@ -43,25 +43,40 @@ class MessageRegenerator @Inject constructor(
             val nextIndex = if (indices.isEmpty()) { if (oldTurn.isEmpty()) 0 else 1 } else indices.last() + 1
             val knownIds = all.mapTo(HashSet()) { it.id }
             try {
-                if (ungrouped.isNotEmpty()) messages.assignVariant(ungrouped, groupId, activeIndex, excluded = true)
-                if (oldIds.isNotEmpty()) messages.updateContextExcluded(oldIds, excluded = true)
-                persistence.invalidateHistory(sessionId)
+                persistence.updateVariants(sessionId, setOf(user.id)) { current ->
+                    current.filter { it.id in oldIds }.map { row ->
+                        row.copy(variantGroupId = row.variantGroupId ?: groupId,
+                            variantIndex = if (row.id in ungrouped) activeIndex else row.variantIndex, isContextExcluded = true)
+                    }
+                }
                 restart(restored)
             } finally {
                 withContext(NonCancellable) {
                     val current = messages.getMessagesBySessionOnce(sessionId)
                     val laterUser = current.firstOrNull { it.id !in knownIds && it.isUserInput() }
                     val generated = current.filter {
-                        it.id !in knownIds && it.role != MessageRole.USER.name &&
+                        it.id !in knownIds && it.isAnswerMaterial() &&
                             (laterUser == null || it.timestamp < laterUser.timestamp)
                     }
                     if (generated.any { it.content.hasVisibleContent() || !it.attachmentsJson.isNullOrBlank() || !it.reasoning.isNullOrBlank() }) {
-                        messages.assignVariant(generated.map { it.id }, groupId, nextIndex, excluded = false)
+                        val generatedIds = generated.mapTo(hashSetOf()) { it.id }
+                        persistence.updateVariants(sessionId) { rows ->
+                            rows.filter { it.id in generatedIds || it.variantGroupId == groupId }.map {
+                                if (it.id in generatedIds) it.copy(variantGroupId = groupId, variantIndex = nextIndex, isContextExcluded = false)
+                                else it.copy(isContextExcluded = true)
+                            }
+                        }
                         val positions = (indices + (if (ungrouped.isNotEmpty()) listOf(activeIndex) else emptyList()) + nextIndex).distinct().sorted()
                         selectVariant(groupId, positions.indexOf(nextIndex))
                     } else {
-                        if (previousActiveIds.isNotEmpty()) messages.updateContextExcluded(previousActiveIds, excluded = false)
-                        selectVariant(groupId, (indices.indexOf(activeIndex)).coerceAtLeast(0))
+                        var restoredSelection = false
+                        persistence.updateVariants(sessionId) { rows ->
+                            // 用户已切到另一有效版本时，迟到的失败收尾不得把旧版本重新加入上下文。
+                            if (rows.any { it.variantGroupId == groupId && !it.isContextExcluded && it.id !in previousActiveIds }) emptyList()
+                            else rows.filter { it.id in previousActiveIds && it.variantGroupId == groupId && it.variantIndex == activeIndex }
+                                .map { it.copy(isContextExcluded = false) }.also { restoredSelection = it.isNotEmpty() }
+                        }
+                        if (restoredSelection) selectVariant(groupId, (indices.indexOf(activeIndex)).coerceAtLeast(0))
                     }
                     persistence.invalidateHistory(sessionId)
                 }
@@ -79,6 +94,11 @@ internal fun regenerationUser(all: List<AgentMessageEntity>, messageId: String):
     val user = all.lastOrNull { it.isUserInput() } ?: return null
     return user.takeIf { target.id == it.id || (target.role == MessageRole.ASSISTANT.name && target.timestamp > it.timestamp) }
 }
+
+private fun AgentMessageEntity.isAnswerMaterial(): Boolean =
+    role != MessageRole.USER.name && !isContextSummary && !isCompactionMarker &&
+        toolName != COMPACTION_FAILURE_TOOL_NAME && toolName != SAMPLING_LOOP_TOOL_NAME &&
+        !content.startsWith(SIDE_QUESTION_PREFIX) && (!isContextExcluded || variantGroupId != null)
 
 private fun AgentMessageEntity.isUserInput(): Boolean =
     role == MessageRole.USER.name && !isCompactionMarker && !isContextSummary && !content.startsWith(BACKGROUND_NOTIFICATION_PREFIX)

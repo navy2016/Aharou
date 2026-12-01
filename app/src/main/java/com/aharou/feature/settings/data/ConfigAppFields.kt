@@ -150,6 +150,17 @@ class ConfigAppFields @Inject constructor(
 
         registry.register(
             DataStoreIntField(
+                path = "app.compaction_timeout_sec",
+                displayName = "压缩总期限（秒）",
+                description = "一次上下文压缩的准备、分块摘要、重试与降级共用的总期限。默认 120 秒，0 表示不限制；修改对下一次压缩生效，与首字节超时独立。",
+                flow = generalSettings.compactionTimeoutSecFlow,
+                setter = { generalSettings.setCompactionTimeoutSec(it) },
+                minValue = 0,
+            ),
+        )
+
+        registry.register(
+            DataStoreIntField(
                 path = "app.max_network_retries",
                 displayName = "网络请求最大重试次数",
                 description = "网络请求失败后的重试次数。默认 6。",

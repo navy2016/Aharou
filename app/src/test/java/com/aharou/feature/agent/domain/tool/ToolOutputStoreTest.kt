@@ -4,7 +4,6 @@ import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.agent.domain.model.AgentImage
 import com.aharou.feature.workspace.domain.FileAccessProvider
-import com.aharou.feature.workspace.domain.PathHomeResolver
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
@@ -37,20 +36,83 @@ class ToolOutputStoreTest {
         every { FileLogger.i(any(), any()) } returns Unit
         every { FileLogger.w(any(), any(), any()) } returns Unit
         fileAccess = mockk()
+        every { fileAccess.forStrictRead() } returns fileAccess
         every { fileAccess.mkdirs(any()) } returns Unit
         every { fileAccess.exists(any()) } answers { archives.containsKey(firstArg()) }
         every { fileAccess.writeFile(any(), any(), any(), any()) } answers {
             assertFalse(thirdArg<Boolean>())
             archives[firstArg()] = secondArg()
         }
-        val homeResolver = mockk<PathHomeResolver>()
-        every { homeResolver.aharouRoot() } returns "/home/remote/.aharou"
-        store = ToolOutputStore(mockk<ContainerInstaller>(), fileAccess, homeResolver)
+        every { fileAccess.toDisplayPath(any()) } answers { firstArg<String>().replace("~", "/home/remote") }
+        store = ToolOutputStore(mockk<ContainerInstaller>())
     }
 
     @After
     fun tearDown() {
         unmockkObject(FileLogger)
+    }
+
+    @Test
+    fun boundLocalArchiveSurvivesGlobalSwitchToSsh() {
+        val mode = com.aharou.feature.settings.data.repository.ExecutionModeHolder()
+        val profiles = mockk<com.aharou.feature.agent.domain.container.ContainerProfileResolver>()
+        val local = mockk<com.aharou.feature.workspace.domain.LocalFileAccess>()
+        val remote = mockk<com.aharou.feature.workspace.domain.RemoteSftpFileAccess>()
+        val binding = com.aharou.feature.agent.domain.execution.ExecutionBinding("tree", "/project", "/trees/one", "builtin-alpine", "LOCAL_PROOT", isolation = "worktree")
+        val profile = com.aharou.feature.agent.domain.container.ContainerProfile.BUILTIN_ALPINE
+        every { profiles.forExecution(binding) } returns profile
+        every { local.forExecution(binding, profile) } returns fileAccess
+        every { fileAccess.toDisplayPath(any()) } answers { firstArg<String>().replace("~", "/root") }
+        val access = com.aharou.feature.workspace.domain.DelegatingFileAccess(mode, profiles, local, remote).forExecution(binding)
+        mode.setMode(com.aharou.feature.settings.data.repository.ExecutionMode.REMOTE_SSH)
+        val original = ToolResult.Success(JsonPrimitive("local-output".repeat(6_000)))
+        val processed = store.process(access, "Bash", "local-call", original) as ToolResult.Success
+        val savedPath = processed.data.jsonObject.getValue("output_path").jsonPrimitive.content
+        assertTrue(savedPath.startsWith("/root/.aharou/tool-output/"))
+        assertEquals(original.data.jsonPrimitive.content, archives.getValue(savedPath))
+        verify(exactly = 0) { remote.forExecution(any(), any()) }
+        verify(exactly = 0) { remote.writeFile(any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun interleavedLocalAndRemoteArchivesUseTheirOwnHomesAndBackends() {
+        val localArchives = mutableMapOf<String, String>()
+        val local = mockk<FileAccessProvider>()
+        every { local.forStrictRead() } returns local
+        every { local.toDisplayPath(any()) } answers { firstArg<String>().replace("~", "/root") }
+        every { local.mkdirs(any()) } returns Unit
+        every { local.exists(any()) } answers { localArchives.containsKey(firstArg()) }
+        every { local.writeFile(any(), any(), any(), any()) } answers { localArchives[firstArg()] = secondArg() }
+        val remoteText = "remote".repeat(10_000)
+        val localText = "local".repeat(12_000)
+        val first = store.boundText(fileAccess, "Bash", "remote-first", remoteText)
+        val second = store.boundText(local, "Bash", "local", localText)
+        val third = store.boundText(fileAccess, "Bash", "remote-last", remoteText)
+        assertTrue(requireNotNull(first.outputPath).startsWith("/home/remote/.aharou/"))
+        assertTrue(requireNotNull(second.outputPath).startsWith("/root/.aharou/"))
+        assertEquals(remoteText, archives.getValue(requireNotNull(third.outputPath)))
+        assertEquals(localText, localArchives.getValue(requireNotNull(second.outputPath)))
+        assertEquals(2, archives.size)
+        assertEquals(1, localArchives.size)
+    }
+
+    @Test
+    fun archiveCancellationIsPropagatedInsteadOfReportedAsStorageFailure() {
+        val cancellation = kotlinx.coroutines.CancellationException("SSH cancelled")
+        every { fileAccess.writeFile(any(), any(), any(), any()) } throws cancellation
+        val failure = runCatching { store.boundText(fileAccess, "Bash", "cancelled", "x".repeat(60_000)) }.exceptionOrNull()
+        assertSame(cancellation, failure)
+        assertTrue(archives.isEmpty())
+    }
+
+    @Test
+    fun archiveExistenceCancellationIsNotHiddenByTheRemoteSafeWrapper() {
+        val cancellation = kotlinx.coroutines.CancellationException("SSH read cancelled")
+        every { fileAccess.exists(any()) } throws cancellation
+        val safe = com.aharou.feature.workspace.domain.SafeFileAccessProvider(fileAccess)
+        val failure = runCatching { store.boundText(safe, "Bash", "cancelled", "x".repeat(60_000)) }.exceptionOrNull()
+        assertSame(cancellation, failure)
+        verify(exactly = 0) { fileAccess.writeFile(any(), any(), any(), any()) }
     }
 
     @Test
@@ -62,7 +124,7 @@ class ToolOutputStoreTest {
             ToolResult.Error("denied", "ACCESS_DENIED")
         )
         results.forEach { original ->
-            assertSame(original, store.process("test", "small", original))
+            assertSame(original, store.process(fileAccess, "test", "small", original))
         }
         verify(exactly = 0) { fileAccess.writeFile(any(), any(), any(), any()) }
     }
@@ -72,9 +134,9 @@ class ToolOutputStoreTest {
         val overhead = ToolResult.Success(JsonPrimitive("")).toTransportString().length
         val exact = ToolResult.Success(JsonPrimitive("a".repeat(40_000 - overhead)))
         assertEquals(40_000, exact.toTransportString().length)
-        assertSame(exact, store.process("test", "exact", exact))
+        assertSame(exact, store.process(fileAccess, "test", "exact", exact))
         val above = ToolResult.Success(JsonPrimitive("a".repeat(40_001 - overhead)))
-        val processed = store.process("test", "above", above) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "above", above) as ToolResult.Success
         assertBounded(processed)
         assertArchive(above, processed.data)
         assertTrue(processed.data.jsonObject.getValue("output_truncated").jsonPrimitive.boolean)
@@ -86,7 +148,7 @@ class ToolOutputStoreTest {
         assertTrue(content.length < 40_000)
         val original = ToolResult.Success(JsonPrimitive(content))
         assertTrue(original.toTransportString().length > 40_000)
-        val processed = store.process("test", "escaped", original) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "escaped", original) as ToolResult.Success
         assertBounded(processed)
         assertArchive(original, processed.data)
         Json.parseToJsonElement(processed.toTransportString())
@@ -105,7 +167,7 @@ class ToolOutputStoreTest {
             "truncated" to JsonPrimitive(false),
             "count" to JsonPrimitive(7)
         )))
-        val processed = store.process("test", "nested", original) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "nested", original) as ToolResult.Success
         assertBounded(processed)
         assertArchive(original, processed.data)
         val data = processed.data.jsonObject
@@ -128,7 +190,7 @@ class ToolOutputStoreTest {
         )
         payloads.forEachIndexed { index, data ->
             val original = ToolResult.Success(data)
-            val processed = store.process("test", "structure-$index", original) as ToolResult.Success
+            val processed = store.process(fileAccess, "test", "structure-$index", original) as ToolResult.Success
             assertBounded(processed)
             assertArchive(original, processed.data)
         }
@@ -137,7 +199,7 @@ class ToolOutputStoreTest {
     @Test
     fun errorMessageIncludesReadableArchiveMetadataAndKeepsCode() {
         val original = ToolResult.Error("\"\\\u0000".repeat(20_000), "REMOTE_FAILED")
-        val processed = store.process("test", "error", original) as ToolResult.Error
+        val processed = store.process(fileAccess, "test", "error", original) as ToolResult.Error
         assertEquals(original.code, processed.code)
         assertBounded(processed)
         val metadata = Json.parseToJsonElement(processed.message.substringAfterLast('\n')).jsonObject
@@ -151,7 +213,7 @@ class ToolOutputStoreTest {
             JsonObject(mapOf("output" to JsonPrimitive("x".repeat(30_000)), "exit_code" to JsonPrimitive(1))),
             "\"partial\n".repeat(8_000)
         )
-        val processed = store.process("test", "partial", original) as ToolResult.Partial
+        val processed = store.process(fileAccess, "test", "partial", original) as ToolResult.Partial
         assertBounded(processed)
         assertArchive(original, processed.data)
         assertEquals(JsonPrimitive(1), processed.data.jsonObject["exit_code"])
@@ -161,7 +223,7 @@ class ToolOutputStoreTest {
     @Test
     fun messageOnlyPartialRetainsItsSmallData() {
         val original = ToolResult.Partial(JsonObject(mapOf("done" to JsonPrimitive(false))), "p".repeat(50_000))
-        val processed = store.process("test", "message-only", original) as ToolResult.Partial
+        val processed = store.process(fileAccess, "test", "message-only", original) as ToolResult.Partial
         assertBounded(processed)
         assertArchive(original, processed.data)
         assertEquals(JsonPrimitive(false), processed.data.jsonObject["done"])
@@ -170,7 +232,7 @@ class ToolOutputStoreTest {
     @Test
     fun unicodePreviewsDoNotSplitSurrogatePairs() {
         val original = ToolResult.Success(JsonPrimitive("汉字😀".repeat(20_000)))
-        val processed = store.process("test", "unicode", original) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "unicode", original) as ToolResult.Success
         assertBounded(processed)
         assertArchive(original, processed.data)
         assertValidSurrogates(processed.data.jsonObject.getValue("output").jsonPrimitive.content)
@@ -182,13 +244,13 @@ class ToolOutputStoreTest {
         val image = AgentImage("image/png", "image-payload".repeat(20_000), "/tmp/image.png")
         val images = listOf(image)
         val small = ToolResult.Success(JsonObject(mapOf("vision_id" to JsonPrimitive("vision-1"))), images)
-        assertSame(small, store.process("test", "small-image", small))
+        assertSame(small, store.process(fileAccess, "test", "small-image", small))
         assertTrue(archives.isEmpty())
         val large = small.copy(data = JsonObject(mapOf(
             "vision_id" to JsonPrimitive("vision-1"),
             "content" to JsonPrimitive("x".repeat(60_000))
         )))
-        val processed = store.process("test", "large-image", large) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "large-image", large) as ToolResult.Success
         assertSame(images, processed.images)
         assertEquals(image, processed.images.single())
         assertBounded(processed)
@@ -208,7 +270,7 @@ class ToolOutputStoreTest {
             ToolResult.Error("e".repeat(60_000), "ORIGINAL_CODE")
         )
         results.forEach { original ->
-            val processed = store.process("test", "failed", original)
+            val processed = store.process(fileAccess, "test", "failed", original)
             assertBounded(processed)
             assertFalse(processed.toTransportString().contains("output_path"))
             assertTrue(processed.toTransportString().contains("output_storage_error"))
@@ -221,7 +283,7 @@ class ToolOutputStoreTest {
     @Test
     fun oversizedErrorCodeReturnsBoundedMetadataAndArchivesOriginal() {
         val original = ToolResult.Error("failure", "code".repeat(20_000))
-        val processed = store.process("test", "large-code", original) as ToolResult.Error
+        val processed = store.process(fileAccess, "test", "large-code", original) as ToolResult.Error
         assertBounded(processed)
         assertEquals("OUTPUT_METADATA_TOO_LARGE", processed.code)
         assertTrue(processed.message.contains("output_metadata_truncated"))
@@ -236,7 +298,7 @@ class ToolOutputStoreTest {
         val original = ToolResult.Success(JsonPrimitive("ok"), listOf(
             AgentImage("image/png", "payload", "/image".repeat(10_000))
         ))
-        val processed = store.process("test", "large-image-path", original) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "large-image-path", original) as ToolResult.Success
         assertBounded(processed)
         assertTrue(processed.images.isEmpty())
         assertTrue(processed.data.jsonObject.getValue("output_metadata_truncated").jsonPrimitive.boolean)
@@ -245,10 +307,10 @@ class ToolOutputStoreTest {
 
     @Test
     fun boundTextIncludesEscapingAndMetadataInItsBudgetAndStoresRawText() {
-        val small = store.boundText("test", "small-text", "ok")
+        val small = store.boundText(fileAccess, "test", "small-text", "ok")
         assertEquals(StoredToolOutput("ok", false, 2, 1), small)
         val raw = "\"\\\n\u0001".repeat(10_000)
-        val stored = store.boundText("test", "raw-text", raw)
+        val stored = store.boundText(fileAccess, "test", "raw-text", raw)
         assertTrue(stored.truncated)
         assertEquals(raw.length.toLong(), stored.totalChars)
         assertEquals(raw, archives.getValue(requireNotNull(stored.outputPath)))
@@ -267,7 +329,7 @@ class ToolOutputStoreTest {
     fun repeatedCallsUseDifferentArchivesWithoutOverwritingFullResults() {
         val original = ToolResult.Success(JsonPrimitive("x".repeat(50_000)))
         repeat(2) {
-            val processed = store.process("same/tool", "same-call", original) as ToolResult.Success
+            val processed = store.process(fileAccess, "same/tool", "same-call", original) as ToolResult.Success
             assertBounded(processed)
             assertArchive(original, processed.data)
         }
@@ -279,7 +341,7 @@ class ToolOutputStoreTest {
     @Test
     fun boundTextStorageFailureHasNoPathAndStillFitsWithFailureMetadata() {
         every { fileAccess.mkdirs(any()) } throws IllegalStateException("no access".repeat(10_000))
-        val stored = store.boundText("test", "raw-failed", "x".repeat(60_000))
+        val stored = store.boundText(fileAccess, "test", "raw-failed", "x".repeat(60_000))
         assertTrue(stored.truncated)
         assertEquals(null, stored.outputPath)
         assertTrue(requireNotNull(stored.storageError).contains("could not be saved"))
@@ -295,7 +357,7 @@ class ToolOutputStoreTest {
     fun partialMessageLinesWinOverSmallData() {
         val message = numberedLines(count = 2_500, width = 8)
         val original = ToolResult.Partial(JsonObject(mapOf("done" to JsonPrimitive(false))), message)
-        val processed = store.process("test", "partial-lines", original) as ToolResult.Partial
+        val processed = store.process(fileAccess, "test", "partial-lines", original) as ToolResult.Partial
         assertBounded(processed)
         assertEquals(JsonPrimitive(false), processed.data.jsonObject["done"])
         assertEquals(JsonPrimitive(2_500), processed.data.jsonObject["output_total_lines"])
@@ -305,7 +367,7 @@ class ToolOutputStoreTest {
     @Test
     fun errorMessageLinesDriveOutputTotalLines() {
         val message = numberedLines(count = 2_000, width = 8)
-        val processed = store.process("test", "error-lines", ToolResult.Error(message, "REMOTE_FAILED")) as ToolResult.Error
+        val processed = store.process(fileAccess, "test", "error-lines", ToolResult.Error(message, "REMOTE_FAILED")) as ToolResult.Error
         assertBounded(processed)
         assertEquals("REMOTE_FAILED", processed.code)
         val metadata = Json.parseToJsonElement(processed.message.substringAfterLast('\n')).jsonObject
@@ -318,17 +380,17 @@ class ToolOutputStoreTest {
     @Test
     fun untruncatedResultsCarryNoLineMetadataAndStillCountLines() {
         val short = ToolResult.Success(JsonPrimitive("a\nb\nc"))
-        assertSame(short, store.process("test", "short-lines", short))
+        assertSame(short, store.process(fileAccess, "test", "short-lines", short))
         assertTrue(archives.isEmpty())
         // 不截断就不动结果（沿用既有行为），但 boundText 仍报真实行数，字段不会拿 0 充数。
-        assertEquals(StoredToolOutput("a\nb\nc", false, 5, 3), store.boundText("test", "short-raw", "a\nb\nc"))
+        assertEquals(StoredToolOutput("a\nb\nc", false, 5, 3), store.boundText(fileAccess, "test", "short-raw", "a\nb\nc"))
         assertTrue(archives.isEmpty())
     }
 
     @Test
     fun truncatedPreviewNamesTheOmittedLineRangeAndTotalLines() {
         val text = numberedLines(count = 4_000, width = 8)
-        val processed = store.process("test", "line-range", ToolResult.Success(JsonPrimitive(text))) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "line-range", ToolResult.Success(JsonPrimitive(text))) as ToolResult.Success
         assertBounded(processed)
         assertArchive(ToolResult.Success(JsonPrimitive(text)), processed.data)
         assertEquals(JsonPrimitive(4_000), processed.data.jsonObject["output_total_lines"])
@@ -342,7 +404,7 @@ class ToolOutputStoreTest {
     @Test
     fun crlfLoneCrAndTrailingNewlineFollowReadFileLineNumbers() {
         val crlf = numberedLines(count = 4_000, width = 8, ending = "\r\n")
-        val crlfStored = store.boundText("test", "crlf", crlf)
+        val crlfStored = store.boundText(fileAccess, "test", "crlf", crlf)
         assertTrue(crlfStored.truncated)
         assertEquals(4_000, crlfStored.totalLines)
         assertEquals(crlf, assertArchivedRaw(crlfStored))
@@ -351,18 +413,18 @@ class ToolOutputStoreTest {
 
         // 末尾无换行不多算一行，末尾有换行也不多算一行（与 BufferedReader.readLine 一致）。
         val noTrailing = numberedLines(count = 4_000, width = 8).trimEnd('\n')
-        assertEquals(4_000, store.boundText("test", "no-trailing", noTrailing).totalLines)
-        assertEquals(StoredToolOutput("a\nb\nc", false, 5, 3), store.boundText("test", "lf", "a\nb\nc"))
-        assertEquals(StoredToolOutput("a\nb\nc\n", false, 6, 3), store.boundText("test", "lf-tail", "a\nb\nc\n"))
-        assertEquals(StoredToolOutput("a\r\nb\r\nc", false, 7, 3), store.boundText("test", "crlf-small", "a\r\nb\r\nc"))
-        assertEquals(StoredToolOutput("a\rb", false, 3, 2), store.boundText("test", "lone-cr", "a\rb"))
-        assertEquals(StoredToolOutput("", false, 0, 0), store.boundText("test", "empty", ""))
+        assertEquals(4_000, store.boundText(fileAccess, "test", "no-trailing", noTrailing).totalLines)
+        assertEquals(StoredToolOutput("a\nb\nc", false, 5, 3), store.boundText(fileAccess, "test", "lf", "a\nb\nc"))
+        assertEquals(StoredToolOutput("a\nb\nc\n", false, 6, 3), store.boundText(fileAccess, "test", "lf-tail", "a\nb\nc\n"))
+        assertEquals(StoredToolOutput("a\r\nb\r\nc", false, 7, 3), store.boundText(fileAccess, "test", "crlf-small", "a\r\nb\r\nc"))
+        assertEquals(StoredToolOutput("a\rb", false, 3, 2), store.boundText(fileAccess, "test", "lone-cr", "a\rb"))
+        assertEquals(StoredToolOutput("", false, 0, 0), store.boundText(fileAccess, "test", "empty", ""))
     }
 
     @Test
     fun singleOmittedLineIsReportedAsOneLine() {
         val text = "x".repeat(60_000)
-        val stored = store.boundText("test", "one-line", text)
+        val stored = store.boundText(fileAccess, "test", "one-line", text)
         assertTrue(stored.truncated)
         assertEquals(1, stored.totalLines)
         assertTrue(stored.preview.contains("...[output truncated; omitted line 1 of 1, "))
@@ -373,7 +435,7 @@ class ToolOutputStoreTest {
     @Test
     fun wideEmojiLinesKeepSurrogatesAndLineNumbers() {
         val text = (1..4_000).joinToString("\n") { "row $it 汉字😀😀" }
-        val stored = store.boundText("test", "emoji-lines", text)
+        val stored = store.boundText(fileAccess, "test", "emoji-lines", text)
         assertEquals(4_000, stored.totalLines)
         assertValidSurrogates(stored.preview)
         assertEquals(text, assertArchivedRaw(stored))
@@ -388,7 +450,7 @@ class ToolOutputStoreTest {
             "stdout" to JsonPrimitive(manyLinesField),
             "nested" to JsonObject(mapOf("stderr" to JsonPrimitive(wideField)))
         )))
-        val processed = store.process("test", "multi-field-lines", original) as ToolResult.Success
+        val processed = store.process(fileAccess, "test", "multi-field-lines", original) as ToolResult.Success
         assertBounded(processed)
         assertArchive(original, processed.data)
         val data = processed.data.jsonObject

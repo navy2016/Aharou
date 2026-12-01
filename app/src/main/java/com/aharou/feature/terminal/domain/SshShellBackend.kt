@@ -17,19 +17,28 @@ private const val TAG = "SshShellBackend"
  * emulator, user input → shell stdin, resize → PTY window size change.
  *
  * The [Session.Shell] must already be started (with a PTY allocated) before being wrapped
- * here. [waitForExit] blocks on [Session.Shell.join]; remote shells have no meaningful
- * exit status, so 0 is always returned (the emulator appends its own "[Process completed]"
- * notice via [com.termux.terminal.TerminalSession] once the reader thread hits EOF).
- * The real exit code cannot be obtained here — [RemoteTerminalSessionManager] recovers it by
- * parsing the `[command exited: N]` marker echoed by the command itself.
+ * here. The Shell interface has no command exit status; [waitForExit] reports -1 after channel EOF.
+ * [RemoteTerminalSessionManager] prefers the `[command exited: N]` marker for background
+ * commands; transport EOF alone cannot prove that a command succeeded.
  */
 class SshShellBackend(
-    private val shell: Session.Shell
+    private val shell: Session.Shell,
+    private val releaseConnection: () -> Unit = {}
 ) : SessionBackend {
 
     // changeWindowDimensions 走网络 I/O，resize 会被 TerminalView 在主线程触发，需切到后台线程
     private val resizeExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "SshShellResize") }
     @Volatile private var closed = false
+    private val resourcesClosed = java.util.concurrent.atomic.AtomicBoolean()
+
+    private fun closeResources() {
+        if (!resourcesClosed.compareAndSet(false, true)) return
+        closed = true
+        resizeExecutor.shutdownNow()
+        try { shell.close() }
+        catch (error: Exception) { FileLogger.w(TAG, "shell.close 异常", error) }
+        finally { releaseConnection() }
+    }
 
     override fun getInputStream(): InputStream = shell.inputStream
 
@@ -37,20 +46,25 @@ class SshShellBackend(
 
     override fun resize(columns: Int, rows: Int) {
         if (closed || resizeExecutor.isShutdown) return
-        resizeExecutor.execute {
-            runCatching { shell.changeWindowDimensions(columns, rows, 0, 0) }
-                .onFailure { FileLogger.w(TAG, "PTY resize 失败 ${columns}x${rows}", it) }
+        try {
+            resizeExecutor.execute {
+                runCatching { shell.changeWindowDimensions(columns, rows, 0, 0) }
+                    .onFailure { FileLogger.w(TAG, "PTY resize 失败 ${columns}x${rows}", it) }
+            }
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            if (!closed) throw error
         }
     }
 
     override fun waitForExit(): Int {
-        // sshj 的 Shell 通道没有退出状态，恒回 0；真实退出码由 RemoteTerminalSessionManager 解析回显标记取得。
-        return runCatching {
+        return try {
             shell.join()
-            0
-        }.getOrElse {
-            FileLogger.w(TAG, "shell.join 异常", it)
-            0
+            -1
+        } catch (error: Exception) {
+            FileLogger.w(TAG, "shell.join 异常", error)
+            -1
+        } finally {
+            closeResources()
         }
     }
 
@@ -62,9 +76,6 @@ class SshShellBackend(
         closed = true
         resizeExecutor.shutdownNow()
         // shell.close() 走网络 I/O，不能在主线程同步执行
-        Thread({
-            runCatching { shell.close() }
-                .onFailure { FileLogger.w(TAG, "shell.close 异常", it) }
-        }, "SshShellClose").start()
+        Thread({ closeResources() }, "SshShellClose").start()
     }
 }

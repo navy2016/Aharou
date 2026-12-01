@@ -57,18 +57,19 @@ class SshHostKeyVerifierTest {
     fun consumePending_exposes_pending_details() {
         val verifier = SshHostKeyVerifier(InMemorySshHostKeyStore())
         val key = rsaPublicKey()
+        val attempt = verifier.forAttempt()
         try {
-            verifier.verify("example.com", 22, key)
+            attempt.verify("example.com", 22, key)
             fail("应抛出 SshHostKeyPendingException")
         } catch (e: SshHostKeyPendingException) {
             // expected
         }
-        val pending = verifier.consumePending()
+        val pending = attempt.consumePending()
         assertEquals("example.com", pending?.host)
         assertEquals(22, pending?.port)
         assertTrue(pending?.fingerprint?.startsWith("SHA256:") == true)
         // 已消费，第二次取不到
-        assertTrue(verifier.consumePending() == null)
+        assertTrue(attempt.consumePending() == null)
     }
 
     @Test
@@ -109,6 +110,111 @@ class SshHostKeyVerifierTest {
         store.save("example.com", 22, sshHostKeyFingerprint(key))
         val e = pendingException(verifier, "example.com", 2222, key)
         assertTrue(!e.changed)
+    }
+
+    @Test
+    fun concurrentTargetsAreQueuedAndConfirmationOnlySavesTheDisplayedRequest() {
+        val store = InMemorySshHostKeyStore()
+        val verifier = SshHostKeyVerifier(store)
+        val first = pendingException(verifier, "first.invalid", 22, rsaPublicKey())
+        val second = pendingException(verifier, "second.invalid", 22, rsaPublicKey())
+        org.junit.Assert.assertSame(first, verifier.globalPending.value)
+        org.junit.Assert.assertFalse(verifier.confirmGlobalPending(second))
+        assertTrue(verifier.confirmGlobalPending(first))
+        assertEquals(first.fingerprint, store.get(first.host, first.port))
+        org.junit.Assert.assertNull(store.get(second.host, second.port))
+        org.junit.Assert.assertSame(second, verifier.globalPending.value)
+        org.junit.Assert.assertFalse(verifier.confirmGlobalPending(first))
+        assertTrue(verifier.confirmGlobalPending(second))
+        org.junit.Assert.assertNull(verifier.globalPending.value)
+    }
+
+    @Test
+    fun duplicateFingerprintKeepsOneDisplayedIdentity() {
+        val verifier = SshHostKeyVerifier(InMemorySshHostKeyStore())
+        val key = rsaPublicKey()
+        val first = pendingException(verifier, "first.invalid", 22, key)
+        val duplicate = pendingException(verifier, "first.invalid", 22, key)
+        org.junit.Assert.assertSame(first, duplicate)
+        assertTrue(verifier.confirmGlobalPending(first))
+        org.junit.Assert.assertNull(verifier.globalPending.value)
+    }
+
+    @Test
+    fun changedFingerprintInvalidatesTheOldDialogCallback() {
+        val store = InMemorySshHostKeyStore()
+        val verifier = SshHostKeyVerifier(store)
+        val old = pendingException(verifier, "first.invalid", 22, rsaPublicKey())
+        val latest = pendingException(verifier, "first.invalid", 22, rsaPublicKey())
+        org.junit.Assert.assertFalse(verifier.confirmGlobalPending(old))
+        verifier.dismissGlobalPending(old)
+        org.junit.Assert.assertSame(latest, verifier.globalPending.value)
+        org.junit.Assert.assertNull(store.get(old.host, old.port))
+        assertTrue(verifier.confirmGlobalPending(latest))
+        assertEquals(latest.fingerprint, store.get(latest.host, latest.port))
+    }
+
+    @Test
+    fun attemptConsumptionCannotTakeAnotherTargetsPendingFingerprint() {
+        val verifier = SshHostKeyVerifier(InMemorySshHostKeyStore())
+        val attempt = verifier.forAttempt()
+        val local = try {
+            attempt.verify("local.invalid", 22, rsaPublicKey())
+            error("expected pending")
+        } catch (error: SshHostKeyPendingException) { error }
+        val other = pendingException(verifier, "other.invalid", 22, rsaPublicKey())
+        org.junit.Assert.assertSame(local, attempt.consumePending())
+        org.junit.Assert.assertSame(other, verifier.globalPending.value)
+        org.junit.Assert.assertNull(attempt.consumePending())
+        org.junit.Assert.assertSame(other, verifier.globalPending.value)
+    }
+
+    @Test
+    fun lateAttemptConsumptionDoesNotRemoveANewerFingerprintForTheSameTarget() {
+        val verifier = SshHostKeyVerifier(InMemorySshHostKeyStore())
+        val attempt = verifier.forAttempt()
+        runCatching { attempt.verify("server.invalid", 22, rsaPublicKey()) }
+        val latest = pendingException(verifier, "server.invalid", 22, rsaPublicKey())
+        assertTrue(attempt.consumePending() != null)
+        org.junit.Assert.assertSame(latest, verifier.globalPending.value)
+    }
+
+    @Test
+    fun dismissedFingerprintDoesNotHideOtherTargetsOrNewKeys() {
+        val verifier = SshHostKeyVerifier(InMemorySshHostKeyStore())
+        val key = rsaPublicKey()
+        val first = pendingException(verifier, "first.invalid", 22, key)
+        val second = pendingException(verifier, "second.invalid", 22, rsaPublicKey())
+        verifier.dismissGlobalPending(first)
+        pendingException(verifier, "first.invalid", 22, key)
+        org.junit.Assert.assertSame(second, verifier.globalPending.value)
+        val changed = pendingException(verifier, "first.invalid", 22, rsaPublicKey())
+        verifier.dismissGlobalPending(second)
+        org.junit.Assert.assertSame(changed, verifier.globalPending.value)
+    }
+
+    @Test
+    fun confirmedConnectionDoesNotClearAnotherTargetsPendingAlert() {
+        val store = InMemorySshHostKeyStore()
+        val verifier = SshHostKeyVerifier(store)
+        val key = rsaPublicKey()
+        store.save("known.invalid", 22, sshHostKeyFingerprint(key))
+        val pending = pendingException(verifier, "other.invalid", 22, rsaPublicKey())
+        assertTrue(verifier.verify("known.invalid", 22, key))
+        org.junit.Assert.assertSame(pending, verifier.globalPending.value)
+    }
+
+    @Test
+    fun twoConnectionAttemptsKeepIndependentResultsEvenWhenConsumedOutOfOrder() {
+        val verifier = SshHostKeyVerifier(InMemorySshHostKeyStore())
+        val first = verifier.forAttempt()
+        val second = verifier.forAttempt()
+        runCatching { first.verify("first.invalid", 22, rsaPublicKey()) }
+        runCatching { second.verify("second.invalid", 22, rsaPublicKey()) }
+        assertEquals("second.invalid", second.consumePending()?.host)
+        assertEquals("first.invalid", verifier.globalPending.value?.host)
+        assertEquals("first.invalid", first.consumePending()?.host)
+        org.junit.Assert.assertNull(verifier.globalPending.value)
     }
 
     @Test

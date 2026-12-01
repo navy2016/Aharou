@@ -54,6 +54,8 @@ internal fun GeneralSettingsSection(
     onSetFirstByteTimeoutSec: (Int) -> Unit,
     streamIdleTimeoutSec: Int,
     onSetStreamIdleTimeoutSec: (Int) -> Unit,
+    compactionTimeoutSec: Int,
+    onSetCompactionTimeoutSec: (Int) -> Unit,
     maxNetworkRetries: Int,
     onSetMaxNetworkRetries: (Int) -> Unit,
     enterToSend: Boolean,
@@ -75,6 +77,7 @@ internal fun GeneralSettingsSection(
     var showStartupSessionSheet by remember { mutableStateOf(false) }
     var editingFirstByteTimeout by remember { mutableStateOf(false) }
     var editingStreamIdleTimeout by remember { mutableStateOf(false) }
+    var editingCompactionTimeout by remember { mutableStateOf(false) }
     var editingMaxNetworkRetries by remember { mutableStateOf(false) }
     var editingCompactionThreshold by remember { mutableStateOf(false) }
     var editingContextTrim by remember { mutableStateOf(false) }
@@ -230,6 +233,19 @@ internal fun GeneralSettingsSection(
             )
             SettingsDivider()
             SettingsRow(
+                title = stringResource(R.string.settings_compaction_timeout),
+                subtitle = stringResource(R.string.settings_compaction_timeout_desc),
+                onClick = { editingCompactionTimeout = true },
+                trailing = {
+                    Text(
+                        text = timeoutLabel(compactionTimeoutSec),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.semanticColors.subtleText
+                    )
+                }
+            )
+            SettingsDivider()
+            SettingsRow(
                 icon = null,
                 title = stringResource(R.string.settings_max_network_retries),
                 subtitle = stringResource(R.string.settings_max_network_retries_desc),
@@ -304,6 +320,19 @@ internal fun GeneralSettingsSection(
                 editingStreamIdleTimeout = false
             },
             onDismiss = { editingStreamIdleTimeout = false }
+        )
+    }
+
+    if (editingCompactionTimeout) {
+        NumberInputDialog(
+            title = stringResource(R.string.settings_compaction_timeout),
+            initialValue = compactionTimeoutSec,
+            hint = stringResource(R.string.settings_timeout_input_hint),
+            onConfirm = {
+                onSetCompactionTimeoutSec(it)
+                editingCompactionTimeout = false
+            },
+            onDismiss = { editingCompactionTimeout = false }
         )
     }
 

@@ -90,8 +90,8 @@ class SideQuestionRunner @Inject constructor(
             id = id,
             inputTokens = response.inputTokens,
             outputTokens = response.outputTokens,
+            isContextExcluded = true,
         )
-        agentMessageDao.updateContextExcluded(listOf(id), excluded = true)
         return answer
     }
 

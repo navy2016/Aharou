@@ -3,7 +3,7 @@ package com.aharou.feature.agent.domain.tool
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.ContainerInstaller
 import com.aharou.feature.workspace.domain.FileAccessProvider
-import com.aharou.feature.workspace.domain.PathHomeResolver
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -31,9 +31,7 @@ data class StoredToolOutput(
 
 @Singleton
 class ToolOutputStore @Inject constructor(
-    private val containerInstaller: ContainerInstaller,
-    private val fileAccess: FileAccessProvider,
-    private val pathHomeResolver: PathHomeResolver
+    private val containerInstaller: ContainerInstaller
 ) {
     private companion object {
         const val TAG = "ToolOutputStore"
@@ -58,12 +56,12 @@ class ToolOutputStore @Inject constructor(
     @Volatile
     private var measuredCache: Pair<String, TextMeasure>? = null
 
-    fun process(toolName: String, callId: String, result: ToolResult): ToolResult {
+    fun process(access: FileAccessProvider, toolName: String, callId: String, result: ToolResult): ToolResult {
         if (textTransportString(result).length <= MAX_INLINE_CHARS) return result
 
         try {
             val fullText = result.toArchiveText()
-            val stored = writeFullOutput(toolName, callId, fullText).toStoredOutput(measureText(fullText))
+            val stored = writeFullOutput(toolName, callId, fullText, access).toStoredOutput(measureText(fullText))
             val structured = fitResult { chars -> previewResult(result, stored, chars, structured = true) }
             return structured ?: fitResult { chars -> previewResult(result, stored, chars, structured = false) }
                 ?: metadataFallback(result, stored)
@@ -73,13 +71,13 @@ class ToolOutputStore @Inject constructor(
         }
     }
 
-    fun boundText(toolName: String, callId: String, text: String): StoredToolOutput {
+    fun boundText(access: FileAccessProvider, toolName: String, callId: String, text: String): StoredToolOutput {
         try {
             val measured = measureText(text)
             if (ToolResult.Success(JsonPrimitive(text)).toTransportString().length <= MAX_INLINE_CHARS) {
                 return StoredToolOutput(text, false, measured.chars, measured.lines)
             }
-            val stored = writeFullOutput(toolName, callId, text).toStoredOutput(measured)
+            val stored = writeFullOutput(toolName, callId, text, access).toStoredOutput(measured)
             val result = requireNotNull(fitResult { chars ->
                 ToolResult.Success(stored.copy(preview = buildPreview(text, chars)).toJsonObject("output"))
             }) { "Tool output storage metadata exceeds the text transport budget" } as ToolResult.Success
@@ -345,14 +343,17 @@ class ToolOutputStore @Inject constructor(
         storageError = storageError
     )
 
-    private fun writeFullOutput(toolName: String, callId: String, text: String): StoredPathResult {
+    private fun writeFullOutput(toolName: String, callId: String, text: String, files: FileAccessProvider): StoredPathResult {
         return try {
-            val dir = "${pathHomeResolver.aharouRoot()}/$OUTPUT_DIR"
-            fileAccess.mkdirs(dir)
-            val path = uniqueOutputPath(dir, toolName, callId)
-            fileAccess.writeFile(path, text, overwrite = false)
+            val access = files.forStrictRead()
+            val dir = access.toDisplayPath("~/.aharou/$OUTPUT_DIR")
+            access.mkdirs(dir)
+            val path = uniqueOutputPath(dir, toolName, callId, access)
+            access.writeFile(path, text, overwrite = false)
             runCatching { FileLogger.i(TAG, "工具输出已保存: $path (${text.length} chars)") }
             StoredPathResult(outputPath = path)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             runCatching { FileLogger.w(TAG, "保存工具输出失败: ${e.message}", e) }
             StoredPathResult(storageError = buildPreview(
@@ -362,7 +363,7 @@ class ToolOutputStore @Inject constructor(
         }
     }
 
-    private fun uniqueOutputPath(dir: String, toolName: String, callId: String): String {
+    private fun uniqueOutputPath(dir: String, toolName: String, callId: String, access: FileAccessProvider): String {
         val timestamp = LocalDateTime.now().format(TIMESTAMP_FORMAT)
         val baseName = buildString {
             append(timestamp)
@@ -378,7 +379,7 @@ class ToolOutputStore @Inject constructor(
         val dirSlash = dir.trimEnd('/')
         var candidate = "$dirSlash/$baseName.log"
         var index = 1
-        while (fileAccess.exists(candidate)) {
+        while (access.exists(candidate)) {
             candidate = "$dirSlash/$baseName-$index.log"
             index++
         }

@@ -119,7 +119,7 @@ sealed class AgentEvent {
     ) : AgentEvent()
 
     /** 上下文压缩失败（如压缩模型不可用）。携带失败原因，UI 展示为可展开的失败卡片；不落库。 */
-    data class CompactionFailed(val reason: String) : AgentEvent()
+    data class CompactionFailed(val reason: String, val reasonCode: String? = null) : AgentEvent()
 
     /**
      * 整个流程因错误终止（如流式请求被网络中断、达到迭代上限）。与 [Completed] 区别：携带错误，UI 应展示错误而非成功。
@@ -163,9 +163,12 @@ interface AgentWorkflow {
      * 手动触发指定会话的上下文压缩（供 /compress 命令调用）。
      * 复用自动压缩逻辑：解析当前生效 provider，对历史消息调用 ContextCompactor。
      * 压缩结果由 ContextCompactor 内部持久化，通过 [onEvent] 回调推送压缩进度事件。
-     * @return 是否实际触发了压缩（历史未超阈值时返回 false，不改动）。
+     * 返回值区分临时投影与已提交摘要；结束事件本身不代表保存成功。
      */
-    suspend fun compactSession(sessionId: String, onEvent: suspend (AgentEvent) -> Unit = {}): Boolean
+    suspend fun compactSession(sessionId: String, onEvent: suspend (AgentEvent) -> Unit = {}): CompactionResult
+
+    /** 从有效历史重建当前模型的容量；不发起摘要请求。 */
+    suspend fun estimateSessionContext(sessionId: String): AgentEvent.ContextUsage
 
     /**
      * 为新建会话生成标题（供首条用户消息后异步调用）。

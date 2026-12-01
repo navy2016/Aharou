@@ -35,7 +35,8 @@ class SubAgentTaskTracker @Inject constructor(
     private val agentTaskDao: AgentTaskDao,
     private val agentMessageDao: AgentMessageDao,
     private val eventBus: SubAgentEventBus,
-    private val chatSessionDao: ChatSessionDao
+    private val chatSessionDao: ChatSessionDao,
+    private val executions: com.aharou.feature.agent.domain.execution.SessionExecutionRepository
 ) : SubAgentRunLifecycle {
     companion object {
         private const val TAG = "SubAgentTaskTracker"
@@ -54,6 +55,7 @@ class SubAgentTaskTracker @Inject constructor(
         if (!started.compareAndSet(false, true)) return
         scope.launch {
             try {
+                executions.initialize()
                 recoverInterruptedTasks()
                 ready.complete(Unit)
             } catch (error: Throwable) {

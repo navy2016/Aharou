@@ -332,7 +332,8 @@ class TerminalSessionTool @Inject constructor(
                     title,
                     notify,
                     context.sessionId,
-                    context.projectRoot
+                    context.executionRoot,
+                    context.executionBinding
                 )
             }
         } catch (e: CancellationException) {
@@ -420,7 +421,7 @@ class TerminalSessionTool @Inject constructor(
         val notify = args["notify"]?.asPlainString()?.toBooleanStrictOrNull() ?: false
         try {
             // 新建标签绑定发起会话的工作区：proot 挂载写死在进程 argv 里，用全局工作区会在切工作区后落错仓库。
-            val tabId = sessionManager.startBackgroundCommand(command, title, notify, context?.sessionId, context?.projectRoot)
+            val tabId = sessionManager.startBackgroundCommand(command, title, notify, context?.sessionId, context?.executionRoot, context?.executionBinding)
             FileLogger.i(TAG, "后台命令已启动 tab=$tabId: $command")
 
             // 轮询捕获初始输出：命令退出则提前结束，否则最多等满 START_CAPTURE_MS。
@@ -522,8 +523,11 @@ class TerminalSessionTool @Inject constructor(
         tab: TabInfo,
         context: com.aharou.feature.agent.domain.model.AgentContext?
     ): Boolean {
+        val execution = context?.executionBinding
+        if (execution != null && (tab.sshIdentity != execution.sshIdentity ||
+                (execution.mode == "REMOTE_SSH" && tab.executionId != execution.id))) return true
         val bound = tab.workspacePath ?: return false
-        val current = context?.projectRoot?.takeIf { it.isNotBlank() } ?: return false
+        val current = context?.executionRoot?.takeIf { it.isNotBlank() } ?: return false
         return bound != current
     }
 
@@ -539,7 +543,7 @@ class TerminalSessionTool @Inject constructor(
     ): String? {
         val tab = sessionManager.listTabs().firstOrNull { it.id == tabId } ?: return null
         if (!workspaceMismatch(tab, context)) return null
-        return "注意：标签 $tabId 绑定的工作区是 ${tab.workspacePath}，与当前会话工作区 ${context?.projectRoot} 不同；" +
+        return "注意：标签 $tabId 绑定的工作区是 ${tab.workspacePath}，与当前会话执行环境 ${context?.executionRoot} 不同；" +
             "该标签里的命令仍落在它自己那个工作区，需要在本会话工作区操作请用 start 新建标签。"
     }
 

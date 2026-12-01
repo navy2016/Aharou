@@ -52,6 +52,8 @@ data class AgentImage(
 )
 
 const val CONTEXT_COMPACTION_MARKER = "What did we do so far?"
+internal fun contextSummaryMarkerId(summaryId: String): String = "summary-marker:$summaryId"
+
 const val CONTEXT_SUMMARY_LEGACY_PREFIX = "【系统提示：早期的对话已被压缩，以下是之前的核心状态摘要】"
 
 val AgentMessage.id: String
@@ -116,5 +118,10 @@ data class AgentContext(
     /** 与上一轮相比工作区变过时，这里是上一轮的工作区；未变时为 null（系统提示据此追加一次性切换提示）。 */
     val workspaceSwitchedFrom: WorkspaceRef? = null,
     /** 界面当前选中的工作区；与会话绑定的 [projectRoot] 不一致时非空，用于提醒别按错仓库操作。 */
-    val selectedWorkspace: WorkspaceRef? = null
-)
+    val selectedWorkspace: WorkspaceRef? = null,
+    val executionBinding: com.aharou.feature.agent.domain.execution.ExecutionBinding? = null,
+    val executionParentDirty: Boolean = false,
+    val historyMutation: Long? = null
+) {
+    val executionRoot: String get() = executionBinding?.executionRoot ?: projectRoot
+}

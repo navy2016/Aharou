@@ -162,8 +162,8 @@ fun AddRemoteConnectionDialog(
     initialConnection: RemoteConnection? = null,
     loginKeys: List<SshLoginKey> = emptyList(),
     pendingHostKey: PendingHostKeyConfirmation? = null,
-    onConfirmHostKey: () -> Unit = {},
-    onRejectHostKey: () -> Unit = {},
+    onConfirmHostKey: (PendingHostKeyConfirmation) -> Boolean = { false },
+    onRejectHostKey: (PendingHostKeyConfirmation) -> Unit = {},
     onDismiss: () -> Unit,
     onAdd: (String, String, String, String, RemoteAuth, RemoteProtocol) -> Unit,
     onTestConnection: (String, String, String, RemoteAuth, RemoteProtocol, (Boolean, String) -> Unit) -> Unit
@@ -365,7 +365,7 @@ fun AddRemoteConnectionDialog(
             // 主机密钥确认：独立弹窗，覆盖在编辑弹窗之上（首次连接/指纹变化时由测试连通性触发）
             pendingHostKey?.let { pending ->
                 AlertDialog(
-                    onDismissRequest = onRejectHostKey,
+                    onDismissRequest = { onRejectHostKey(pending) },
                     containerColor = MaterialTheme.colorScheme.surface,
                     title = {
                         Text(
@@ -384,7 +384,7 @@ fun AddRemoteConnectionDialog(
                     confirmButton = {
                         TextButton(
                             onClick = {
-                                onConfirmHostKey()
+                                if (!onConfirmHostKey(pending)) return@TextButton
                                 // 确认后立即重测：指纹已保存，此次应直接连通
                                 isTesting = true
                                 onTestConnection(host, port, username, currentAuth, protocol) { success, msg ->
@@ -397,7 +397,7 @@ fun AddRemoteConnectionDialog(
                         }
                     },
                     dismissButton = {
-                        TextButton(onClick = onRejectHostKey) {
+                        TextButton(onClick = { onRejectHostKey(pending) }) {
                             Text(stringResource(R.string.ssh_host_key_reject))
                         }
                     }

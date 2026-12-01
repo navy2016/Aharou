@@ -16,7 +16,9 @@ import org.junit.Test
 
 class DelegatingFileAccessTest {
     private val mode = ExecutionModeHolder()
-    private val resolver = mockk<ContainerProfileResolver>()
+    private val resolver = mockk<ContainerProfileResolver> {
+        every { executionFor(any()) } returns null
+    }
     private val local = mockk<LocalFileAccess>()
     private val remote = mockk<RemoteSftpFileAccess>()
 
@@ -51,7 +53,7 @@ class DelegatingFileAccessTest {
 
     @Test fun localBindingDoesNotRequireSshConfiguration() {
         val connection = RemoteSshConnection(mockk(), mockk(), mockk(), mockk())
-        val remoteWithoutConfiguration = RemoteSftpFileAccess(connection, mockk<WorkspaceRepository>())
+        val remoteWithoutConfiguration = RemoteSftpFileAccess(connection, mockk<WorkspaceRepository>(), mockk())
         val boundLocal = mockk<FileAccessProvider>()
         every { local.forWorkspace("/local/a") } returns boundLocal
         every { boundLocal.readFile("~/workspace/file") } returns "local only"

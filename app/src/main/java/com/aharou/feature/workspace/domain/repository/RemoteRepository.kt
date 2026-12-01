@@ -254,6 +254,7 @@ class RemoteRepository @Inject constructor(
         // 「尝试令牌 + 工作区快照」就是回来时判定这次尝试是否已作废的依据。
         val attempt = beginConnectAttempt(mountId)
         val workspaceSnapshot = workspaceRepository.currentPath()
+        val hostKeyAttempt = hostKeyVerifier.forAttempt()
         var client: RemoteSyncClient? = null
         var published = false
         try {
@@ -270,7 +271,7 @@ class RemoteRepository @Inject constructor(
             val mount = mountEntity.toDomainModel(conn)
 
             client = when (conn.protocol) {
-                RemoteProtocol.SFTP -> SftpSyncClient(hostKeyVerifier, privateKeyStore)
+                RemoteProtocol.SFTP -> SftpSyncClient(hostKeyAttempt, privateKeyStore)
                 RemoteProtocol.FTP -> FtpSyncClient()
             }
 
@@ -313,8 +314,8 @@ class RemoteRepository @Inject constructor(
             throw e
         } catch (e: Exception) {
             abortConnectAttempt(mountId, published, client)
-            // 挂载连接不弹确认：提示用户先去连接配置页测试连通性完成确认
-            val pending = hostKeyVerifier.consumePending()
+            // 只读取该次挂载连接的校验结果，其他目标的全局确认继续排队。
+            val pending = hostKeyAttempt.consumePending()
             if (pending != null) {
                 Result.failure(Exception("主机密钥未确认，请先在「连接配置」页测试连通性完成确认"))
             } else {
@@ -456,16 +457,18 @@ class RemoteRepository @Inject constructor(
         auth: RemoteAuth,
         protocol: RemoteProtocol
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        val hostKeyAttempt = hostKeyVerifier.forAttempt()
         try {
             val client = when (protocol) {
-                RemoteProtocol.SFTP -> SftpSyncClient(hostKeyVerifier, privateKeyStore)
+                RemoteProtocol.SFTP -> SftpSyncClient(hostKeyAttempt, privateKeyStore)
                 RemoteProtocol.FTP -> FtpSyncClient()
             }
             client.connect(host, port, username, auth)
             client.disconnect()
             Result.success(Unit)
         } catch (e: Exception) {
-            val pending = hostKeyVerifier.consumePending()
+            if (e is CancellationException) throw e
+            val pending = hostKeyAttempt.consumePending()
             if (pending != null) {
                 throw HostKeyConfirmationRequiredException(
                     pending.host, pending.port, pending.keyType, pending.fingerprint, pending.changed

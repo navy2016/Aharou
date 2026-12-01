@@ -106,6 +106,82 @@ class MigrationTest {
         db.close()
     }
 
+    @Test
+    fun migrate_80_to_current_preserves_checkpoints_and_adds_execution_bindings() {
+        helper.createDatabase(dbName, 80).apply {
+            execSQL("INSERT INTO session_checkpoints (id, sessionId, userMessageId, promptSnippet, createdAt) VALUES ('cp', 'session', 'message', 'old', 1)")
+            close()
+        }
+        val db = Room.databaseBuilder(context, AgentDatabase::class.java, dbName)
+            .addMigrations(*MigrationLoader.loadMigrations(context)).build()
+        val sqlite = db.openHelper.writableDatabase
+        sqlite.query("SELECT executionId FROM session_checkpoints WHERE id = 'cp'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertTrue(cursor.isNull(0))
+        }
+        sqlite.query("SELECT COUNT(*) FROM session_execution_bindings").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals(0, cursor.getInt(0))
+        }
+        db.close()
+    }
+
+    @Test
+    fun migrate_81_to_current_preserves_legacy_pipeline_without_guessing_parent() {
+        val sqlite = helper.createDatabase(dbName, 80)
+        // Schema 81 is produced by the real migration because its exported JSON is not checked in.
+        MigrationLoader.loadMigrations(context).single { it.startVersion == 80 }.migrate(sqlite)
+        // Kotlin 实体默认值不会用于原始 SQL；夹具需满足旧 schema 的所有非空列。
+        sqlite.execSQL("""
+            INSERT INTO chat_sessions (
+                id, title, createdAt, updatedAt, workspacePath, mode, reasoningEffort,
+                totalInputTokens, totalOutputTokens, lastInputTokens, isPinned, ghostMode,
+                goalTurnCount, goalStartInputTokens, goalStartOutputTokens
+            ) VALUES ('parent', 'chat', 1, 1, '/project', 'BUILD', 'DEFAULT', 0, 0, 0, 0, 0, 0, 0, 0)
+        """.trimIndent())
+        listOf("parent", "pipeline:old").forEach { id ->
+            sqlite.execSQL("INSERT INTO session_execution_bindings (sessionId, executionId, projectRoot, executionRoot, profileId, mode, isolation, projectExecutionRoot, state, createdAt) " +
+                "VALUES (?, 'execution', '/project', '/trees/one', 'builtin-alpine', 'LOCAL_PROOT', 'worktree', '/project', 'preparing', 1)", arrayOf(id))
+        }
+        MigrationLoader.loadMigrations(context).single { it.startVersion == 81 }.migrate(sqlite)
+        sqlite.query("SELECT ownerKind, ownerSessionId, state, executionRoot FROM session_execution_bindings WHERE sessionId = 'pipeline:old'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("pipeline", cursor.getString(0))
+            assertTrue(cursor.isNull(1))
+            assertEquals("preparing", cursor.getString(2))
+            assertEquals("/trees/one", cursor.getString(3))
+        }
+        sqlite.query("SELECT ownerKind, ownerSessionId FROM session_execution_bindings WHERE sessionId = 'parent'").use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("session", cursor.getString(0))
+            assertEquals("parent", cursor.getString(1))
+        }
+        sqlite.close()
+    }
+
+    @Test
+    fun migrate_82_to_current_preserves_history_without_inventing_summary_versions() {
+        val sqlite = helper.createDatabase(dbName, 80)
+        val migrations = MigrationLoader.loadMigrations(context)
+        migrations.filter { it.startVersion in 80..81 }.forEach { it.migrate(sqlite) }
+        sqlite.execSQL("INSERT INTO agent_messages (id, sessionId, role, content, timestamp, isError, isCompacted, isContextSummary, isCompactionMarker, inputTokens, outputTokens, cachedInputTokens, isContextExcluded, variantIndex) " +
+            "VALUES ('legacy', 's', 'ASSISTANT', 'handoff', 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)")
+        migrations.single { it.startVersion == 82 }.migrate(sqlite)
+        sqlite.query("SELECT content, isContextSummary FROM agent_messages WHERE id='legacy'").use {
+            assertTrue(it.moveToFirst()); assertEquals("handoff", it.getString(0)); assertEquals(1, it.getInt(1))
+        }
+        for (table in listOf("context_summaries", "context_summary_sources")) sqlite.query("SELECT COUNT(*) FROM $table").use {
+            assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0))
+        }
+        sqlite.query("PRAGMA index_list(context_summary_sources)").use { cursor ->
+            val names = mutableSetOf<String>()
+            while (cursor.moveToNext()) names += cursor.getString(cursor.getColumnIndexOrThrow("name"))
+            assertTrue("index_context_summary_sources_sourceId" in names)
+            assertTrue("index_context_summary_sources_summaryId_position" in names)
+        }
+        sqlite.close()
+    }
+
     /**
      * 未来新增迁移（51+）时把 @AutoMigration/新迁移加进来后在此补升级用例：
      * createDatabase(50) → 跑迁移数组 → 断言新列/新表存在。

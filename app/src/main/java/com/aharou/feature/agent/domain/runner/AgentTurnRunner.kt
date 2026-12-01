@@ -31,6 +31,7 @@ import com.aharou.feature.agent.presentation.AgentAttachment
 import com.aharou.feature.agent.presentation.COMPACTION_FAILURE_TOOL_NAME
 import com.aharou.feature.agent.presentation.SAMPLING_LOOP_TOOL_NAME
 import com.aharou.feature.agent.presentation.MessageRole
+import com.aharou.feature.agent.presentation.displayReason
 import com.aharou.feature.agent.presentation.hasVisibleContent
 import com.aharou.feature.settings.data.repository.DefaultModelSettingsRepository
 import com.aharou.feature.settings.data.repository.ModelReasoningEffortRepository
@@ -76,6 +77,7 @@ data class AgentTurnRequest(
     val persistUserMessage: Boolean = true,
     val expectedSubAgentRunId: String? = null,
     val existingUserMessageId: String? = null,
+    val newUserMessageId: String? = null,
 )
 
 /**
@@ -107,6 +109,7 @@ class AgentTurnRunner @Inject constructor(
     private val subAgentRunLifecycle: SubAgentRunLifecycle,
     private val subAgentWriteLease: SubAgentWriteLease,
     private val workspaceRepository: WorkspaceRepository,
+    private val executions: com.aharou.feature.agent.domain.execution.SessionExecutionRepository,
     private val pendingQuestionStore: PendingUserQuestionStore,
     @param:ApplicationContext private val context: Context,
 ) {
@@ -197,7 +200,32 @@ class AgentTurnRunner @Inject constructor(
         val initialSession = sessionUseCase.getSessionById(sessionId) ?: return@flow
         val parentId = initialSession.parentId
         val reservedRun = subAgentEventBus.currentRun(sessionId)?.takeIf { it.version == 0L }
+        val root = initialSession.workspacePath.ifBlank { turn.projectRoot.ifBlank { currentWorkspacePath() } }
+        val execution = try {
+            if (root.isBlank()) null else executions.resolve(sessionId, root)
+        } catch (error: Exception) {
+            reservedRun?.let { reserved ->
+                subAgentEventBus.stopReserved(com.aharou.feature.agent.domain.subagent.SubAgentEvent(sessionId,
+                    reserved.parentSessionId, SubAgentEventType.FAILED, error.message.orEmpty(), accepted = false, runId = reserved.runId))
+                subAgentEventBus.releaseReserved(reserved)
+            }
+            if (error is CancellationException) throw error
+            emit(AgentEvent.Failed(error.message.orEmpty(), "EXECUTION_NOT_READY"))
+            return@flow
+        }
         val run = try {
+        if (parentId != null) {
+            val parent = sessionUseCase.getSessionById(parentId)
+            if (parent == null) {
+                reservedRun?.let(subAgentEventBus::releaseReserved)
+                emit(AgentEvent.Failed("Parent session no longer exists", "SESSION_NOT_FOUND"))
+                return@flow
+            }
+            val childMode = runCatching { AgentMode.valueOf(initialSession.mode) }.getOrDefault(AgentMode.BUILD)
+            val parentMode = runCatching { AgentMode.valueOf(parent.mode) }.getOrDefault(AgentMode.BUILD)
+            val limited = childMode.limitedBy(parentMode)
+            if (limited != childMode) sessionUseCase.updateMode(sessionId, limited.name)
+        }
             parentId?.let { subAgentRunLifecycle.beginRun(sessionId, it, turn.expectedSubAgentRunId) }
         } catch (rejected: SubAgentRunRejectedException) {
             emit(AgentEvent.Failed(rejected.message.orEmpty(), rejected.reasonCode))
@@ -218,7 +246,10 @@ class AgentTurnRunner @Inject constructor(
         }
         var terminalType = SubAgentEventType.FAILED
         var terminalError: String? = null
+        var executionUse: com.aharou.feature.agent.domain.subagent.ExecutionUse? = null
         try {
+        // Root chats forked from a worktree also hold it in use, without consuming a subagent slot.
+        executionUse = execution?.let { subAgentEventBus.acquireExecutionUse(sessionId, it.id) }
 
         // 兼容历史会话：尚未绑定 provider/model 的会话，发消息时固化下来，
         // 免得之后默认模型变动把已有会话带偏。
@@ -245,13 +276,15 @@ class AgentTurnRunner @Inject constructor(
             messagePersistenceUseCase.invalidateHistory(sessionId)
         }
         // 必须在插入本次用户消息之前取历史：workflow 会自己把 userRequest 加进去，避免重复。
+        val historyMutation = messagePersistenceUseCase.mutationVersion(sessionId)
         val history = messagePersistenceUseCase.buildHistory(sessionId, SessionUseCase.PENDING_TOOL_MARKER)
             .filterNot { it is com.aharou.feature.agent.domain.model.AgentMessage.UserMessage && it.id == turn.existingUserMessageId }
         val isFirst = history.isEmpty()
 
-        val userMsgId = turn.existingUserMessageId ?: UUID.randomUUID().toString()
+        val userMsgId = turn.existingUserMessageId ?: turn.newUserMessageId ?: UUID.randomUUID().toString()
         // 隐身会话不建检查点、不动标题：检查点会存下用户提问片段、标题会写进会话行，都属内容外泄。
         val ghost = messagePersistenceUseCase.isGhost(sessionId)
+        if (ghost) checkpointManager.setActiveCheckpointId(sessionId, null)
         if (!turn.isAutoTrigger && turn.existingUserMessageId == null) {
             messagePersistenceUseCase.persist(
                 sessionId,
@@ -261,7 +294,7 @@ class AgentTurnRunner @Inject constructor(
                 attachments = turn.inputAttachments,
             )
             if (!ghost) {
-                checkpointManager.createCheckpoint(sessionId, userMsgId, turn.text)
+                checkpointManager.createCheckpoint(sessionId, userMsgId, turn.text, execution)
                 if (isFirst && !turn.skipTitleUpdate) {
                     sessionUseCase.updateTitle(sessionId, sessionUseCase.deriveTitle(turn.text))
                     // 后台异步用 LLM 生成更贴切的标题替换临时标题；失败或取不到时保留临时标题
@@ -292,7 +325,8 @@ class AgentTurnRunner @Inject constructor(
         val agentDefinition = withContext(Dispatchers.IO) {
             sessionEntity?.takeIf { it.parentId != null }
                 ?.subagentType
-                ?.let { agentDefinitionRepository.findIncludingDisabled(it) }
+                ?.let { name -> if (execution == null) agentDefinitionRepository.findIncludingDisabled(name) else
+                    agentDefinitionRepository.listForExecution(execution, includeDisabled = true).firstOrNull { it.definition.name.equals(name, true) }?.definition }
         }
         val isSub = sessionEntity?.parentId != null
 
@@ -300,8 +334,9 @@ class AgentTurnRunner @Inject constructor(
         // 调用方没给 projectRoot 时回退到会话绑定的工作区、再回退全局当前值：
         // ask_ai 这类投递不带 projectRoot，而工具执行用的是全局当前工作区，两边不一致会让
         // 系统提示说「未选择工作区」、命令却落在远程容器里。
-        val effectiveProjectRoot = turn.projectRoot.takeIf { it.isNotBlank() }
+        val effectiveProjectRoot = execution?.projectRoot
             ?: sessionDomain?.workspacePath?.takeIf { it.isNotBlank() }
+            ?: turn.projectRoot.takeIf { it.isNotBlank() }
             ?: workspaceRepository.current.value?.path.orEmpty()
         val workspace = effectiveProjectRoot.takeIf { it.isNotBlank() }?.let(::workspaceRef)
         val previousWorkspace = workspace?.let { lastWorkspaceBySession.put(sessionId, it) }
@@ -336,6 +371,8 @@ class AgentTurnRunner @Inject constructor(
             workspaceName = workspace?.name,
             workspaceSwitchedFrom = switchedFrom,
             selectedWorkspace = selectedWorkspace,
+            executionBinding = execution,
+            historyMutation = historyMutation,
             // 模型身份：会话上就存着 provider / model，顺手带进上下文，供系统提示词注入。
             modelIdentity = sessionEntity?.model?.takeIf { it.isNotBlank() }
                 ?.let { ModelIdentity(modelId = it, providerId = sessionEntity.providerId) },
@@ -363,15 +400,24 @@ class AgentTurnRunner @Inject constructor(
             tools = tools,
             trigger = turn.trigger,
         ).collect { event ->
+            if (messagePersistenceUseCase.mutationVersion(sessionId) != historyMutation) {
+                when (event) {
+                    is AgentEvent.AssistantText -> { event.persisted?.complete(Unit); return@collect }
+                    is AgentEvent.ToolCallStarted -> return@collect
+                    is AgentEvent.ToolCallFinished -> { event.persisted?.complete(Unit); return@collect }
+                    else -> Unit
+                }
+            }
             // 先转发、后落库：调用方先清流式气泡，落库消息才不会与它同屏并存。
             emit(event)
+            withContext(com.aharou.feature.agent.domain.session.HistoryMutationContext(sessionId, historyMutation)) {
             when (event) {
                 is AgentEvent.CompactionFailed -> {
                     // 落库为无配对的 TOOL 消息：界面渲染失败卡片，buildHistory 回放时自动丢弃
                     messagePersistenceUseCase.persist(
                         sessionId,
                         MessageRole.TOOL,
-                        event.reason,
+                        event.displayReason(context),
                         toolName = COMPACTION_FAILURE_TOOL_NAME,
                         isError = true,
                     )
@@ -464,9 +510,13 @@ class AgentTurnRunner @Inject constructor(
 
                 else -> Unit
             }
+            }
         }
 
         sessionUseCase.touch(sessionId, messagePersistenceUseCase.nextTimestamp())
+        } catch (rejected: SubAgentRunRejectedException) {
+            terminalError = rejected.message
+            emit(AgentEvent.Failed(rejected.message.orEmpty(), rejected.reasonCode))
         } catch (cancelled: CancellationException) {
             terminalType = SubAgentEventType.STOPPED
             throw cancelled
@@ -475,13 +525,15 @@ class AgentTurnRunner @Inject constructor(
             terminalError = error.message
             throw error
         } finally {
-            if (run != null) withContext(NonCancellable) {
-                try {
-                    emitSubAgentFinished(run, terminalType, terminalError)
-                } finally {
-                    subAgentEventBus.releaseRun(run)
+            try {
+                if (run != null) withContext(NonCancellable) {
+                    try {
+                        emitSubAgentFinished(run, terminalType, terminalError)
+                    } finally {
+                        subAgentEventBus.releaseRun(run)
+                    }
                 }
-            }
+            } finally { executionUse?.let(subAgentEventBus::releaseExecutionUse) }
         }
     }
 

@@ -60,7 +60,7 @@ class RemoteSftpFileAccessTest {
         every { sftp.statExistence(any()) } returns null
         coEvery { connection.sftp() } returns sftp
         coEvery { connection.invalidateSftp() } just Runs
-        return RemoteSftpFileAccess(connection, workspace)
+        return RemoteSftpFileAccess(connection, workspace, mockk())
     }
 
     @Test fun boundWorkspaceIgnoresGlobalSelectionForPathsAndDisplay() {
@@ -96,7 +96,7 @@ class RemoteSftpFileAccessTest {
     }
 
     @Test fun unconfiguredRemoteLegCanBeBoundWithoutNetwork() {
-        val a = RemoteSftpFileAccess(connection, workspace).forWorkspace("/local/a")
+        val a = RemoteSftpFileAccess(connection, workspace, mockk()).forWorkspace("/local/a")
         assertEquals("~/workspace/file", a.toDisplayPath("/local/a/file"))
         coVerify(exactly = 0) { connection.sftp() }
         try {

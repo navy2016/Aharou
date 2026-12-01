@@ -3,6 +3,10 @@ package com.aharou.feature.workspace.domain
 import com.aharou.core.util.BoundedLineReader
 import com.aharou.core.util.FileLogger
 import com.aharou.feature.agent.domain.container.RemoteConnectionConfig
+import com.aharou.feature.agent.domain.container.ExecutionSshConnections
+import kotlinx.coroutines.CancellationException
+import com.aharou.feature.agent.domain.execution.ExecutionBinding
+import com.aharou.feature.agent.domain.execution.executionIdentity
 import com.aharou.feature.agent.domain.container.RemoteSshConnection
 import com.aharou.feature.agent.domain.container.friendlySshError
 import com.aharou.feature.workspace.data.repository.WorkspaceRepository
@@ -42,6 +46,7 @@ private const val MAX_REMOTE_READ_BYTES = 8L * 1024 * 1024
 
 /** 远程文件超过上限时抛出：调用方据此给出「内容过大」提示，而不是误判为文件不存在。 */
 class RemoteOutputTooLargeException(message: String) : IOException(message)
+private class RemoteStreamInterruptedException : IOException("SSH stream was interrupted; read the file again")
 
 /**
  * [FileAccessProvider] 的远程实现：走 SFTP 协议读写远程文件。
@@ -58,12 +63,16 @@ class RemoteSftpFileAccess private constructor(
     private val workspaceRepository: WorkspaceRepository,
     private val boundWorkspace: String?,
     private val boundConfig: RemoteConnectionConfig?,
-    private val boundHome: String?
+    private val boundHome: String?,
+    private val execution: ExecutionBinding? = null,
+    private val executionConnections: ExecutionSshConnections? = null
 ) : FileAccessProvider {
 
+    @Volatile private var executionSnapshot: com.aharou.feature.agent.domain.container.SftpConnectionSnapshot? = null
+
     @Inject
-    constructor(connection: RemoteSshConnection, workspaceRepository: WorkspaceRepository) :
-        this(connection, workspaceRepository, null, null, null)
+    constructor(connection: RemoteSshConnection, workspaceRepository: WorkspaceRepository, executionConnections: ExecutionSshConnections) :
+        this(connection, workspaceRepository, null, null, null, executionConnections = executionConnections)
 
     override fun forWorkspace(workspacePath: String): FileAccessProvider {
         if (workspacePath.isBlank()) return this
@@ -71,8 +80,15 @@ class RemoteSftpFileAccess private constructor(
         return RemoteSftpFileAccess(
             connection, workspaceRepository, workspacePath,
             if (boundWorkspace != null) boundConfig else snapshot?.config,
-            if (boundWorkspace != null) boundHome else snapshot?.home
+            if (boundWorkspace != null) boundHome else snapshot?.home, execution, executionConnections
         )
+    }
+
+    override fun forExecution(binding: ExecutionBinding,
+        profile: com.aharou.feature.agent.domain.container.ContainerProfile?): FileAccessProvider {
+        val pool = requireNotNull(executionConnections)
+        return RemoteSftpFileAccess(connection, workspaceRepository, binding.executionRoot, null, null, binding, pool)
+            .also { it.executionSnapshot = pool.snapshot(binding) }
     }
 
     /** 当前选中工作区在远程服务器上的真实路径（如 /data/.../test/111）。 */
@@ -86,7 +102,14 @@ class RemoteSftpFileAccess private constructor(
 
     /** 把 AI 路径映射到远程服务器上的真实路径。 */
     private fun toRemotePath(path: String): String {
-        val home = if (boundWorkspace != null) {
+        val home = if (execution != null) {
+            executionSnapshot?.home ?: runBlocking(Dispatchers.IO) {
+                requireNotNull(executionConnections).withConnection(execution) { target ->
+                    executionSnapshot = target.fileAccessSnapshot
+                    target.remoteHome ?: throw IOException("SSH home is unavailable")
+                }
+            }
+        } else if (boundWorkspace != null) {
             boundHome ?: connection.fileAccessSnapshot?.takeIf { it.config == boundConfig }?.home
         } else connection.remoteHome
         return remotePathFor(path, currentWorkspaceRoot(), home)
@@ -94,27 +117,34 @@ class RemoteSftpFileAccess private constructor(
 
     /** 把远程路径还原为 AI 视角的容器路径（回显用）。 */
     private fun toDisplayPathFromRemote(remotePath: String): String =
-        displayPathFor(remotePath, currentWorkspaceRoot())
+        if (execution?.isWorktree == true) remotePath else displayPathFor(remotePath, currentWorkspaceRoot())
 
     private fun requireBoundConnection() {
+        if (execution != null && connection.config?.executionIdentity() != execution.sshIdentity) throw IOException("SSH execution identity changed")
         if (boundWorkspace != null && boundConfig == null) {
             throw IOException("SSH connection was not configured when the workspace was bound; rebind before accessing files")
         }
     }
 
     /** 共享锁内校验连接身份并获取通道；写入不自动重试，避免重复提交。 */
-    private fun <T> withSftp(block: (SFTPClient) -> T): T = runBlocking {
-        requireBoundConnection()
-        withContext(Dispatchers.IO) {
-            connection.withSftpOperation(boundConfig) {
-                val sftp = try {
-                    connection.sftp()
-                } catch (e: Exception) {
-                    throw IOException(friendlySshError(e), e)
-                }
-                guarded { block(sftp) }
+    private fun <T> withSftp(block: (SFTPClient) -> T): T = runBlocking(Dispatchers.IO) {
+        val lease = execution?.let { requireNotNull(executionConnections).acquire(it) }
+        val target = lease?.connection ?: connection
+        try {
+            if (execution != null) {
+                val previousHome = executionSnapshot?.home
+                val snapshot = target.fileAccessSnapshot ?: throw IOException("SSH connection is unavailable")
+                if (previousHome != null && previousHome != snapshot.home) throw IOException("SSH home changed; rebind the execution before accessing files")
+                executionSnapshot = snapshot
             }
-        }
+            if (execution == null) requireBoundConnection()
+            target.withSftpOperation(if (execution == null) boundConfig else target.config) {
+                val sftp = try { target.sftp() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { throw IOException(friendlySshError(e), e) }
+                guarded(target) { block(sftp) }
+            }
+        } finally { lease?.release() }
     }
 
     /**
@@ -123,15 +153,16 @@ class RemoteSftpFileAccess private constructor(
      */
     private fun <T> onSftp(block: () -> T): T = runBlocking {
         requireBoundConnection()
-        withContext(Dispatchers.IO) { connection.withSftpOperation(boundConfig) { guarded(block) } }
+        withContext(Dispatchers.IO) { connection.withSftpOperation(boundConfig) { guarded(connection, block) } }
     }
 
     /** 传输层异常时丢弃 SFTP 通道（下次调用自动重建）后原样抛出；业务错误不重建。 */
-    private suspend fun <T> guarded(block: () -> T): T = try {
+    private suspend fun <T> guarded(target: RemoteSshConnection, block: () -> T): T = try {
         block()
     } catch (e: Exception) {
-        if (e !is SFTPException && e !is NoSuchFileException && e !is FileAlreadyExistsException) {
-            runCatching { connection.invalidateSftp() }
+        if (e is CancellationException) throw e
+        if (e !is SFTPException && e !is NoSuchFileException && e !is FileAlreadyExistsException && e !is RemoteStreamInterruptedException) {
+            runCatching { target.invalidateSftp() }
         }
         throw e
     }
@@ -144,6 +175,27 @@ class RemoteSftpFileAccess private constructor(
      */
     override fun readLines(path: String): Sequence<String> {
         val remote = toRemotePath(path)
+        if (execution != null) return com.aharou.core.util.boundedLines {
+            // Sequence consumers may stop without closing the iterator. Each byte read owns and closes its
+            // remote handle, so abandoning a search cannot pin a transport or its SFTP lock indefinitely.
+            val stream = object : InputStream() {
+                private var offset = 0L
+                private var originalClient: SFTPClient? = null
+                override fun read(): Int {
+                    val byte = ByteArray(1)
+                    return if (read(byte, 0, 1) < 0) -1 else byte[0].toInt() and 0xff
+                }
+                override fun read(bytes: ByteArray, start: Int, length: Int): Int {
+                    if (length == 0) return 0
+                    return withSftp { sftp ->
+                        if (originalClient != null && originalClient !== sftp) throw RemoteStreamInterruptedException()
+                        originalClient = sftp
+                        sftp.open(remote).use { file -> file.read(offset, bytes, start, length) }
+                    }.also { if (it > 0) offset += it }
+                }
+            }
+            InputStreamReader(stream, Charsets.UTF_8)
+        }
         return sequence {
             val reader = withSftp { sftp ->
                 val attrs = sftp.statExistence(remote) ?: throw NoSuchFileException(remote)
@@ -180,7 +232,8 @@ class RemoteSftpFileAccess private constructor(
     }
 
     override fun resourceKey(path: String): String = withSftp { sftp ->
-        val config = boundConfig ?: connection.config ?: throw IOException("SSH 未连接")
+        val config = (if (execution != null) executionSnapshot?.config else boundConfig ?: connection.config)
+            ?: throw IOException("SSH 未连接")
         val remote = toRemotePath(path)
         var parent = remote
         val suffix = ArrayDeque<String>()
@@ -347,7 +400,7 @@ class RemoteSftpFileAccess private constructor(
         } catch (e: Exception) {
             // 用完即删：临时文件不依赖 deleteOnExit（只在进程退出清），失败路径也回收，避免长会话累积。
             runCatching { tempFile.delete() }
-            if (e is NoSuchFileException) throw e
+            if (e is CancellationException || e is NoSuchFileException) throw e
             FileLogger.e(TAG, "copyToLocal 失败: $remote", e)
             throw NoSuchFileException(remote)
         }

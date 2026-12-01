@@ -23,7 +23,7 @@ internal fun HostKeyGlobalAlert(verifier: SshHostKeyVerifier) {
     val context = LocalContext.current
     pending?.let { p ->
         AlertDialog(
-            onDismissRequest = { verifier.dismissGlobalPending() },
+            onDismissRequest = { verifier.dismissGlobalPending(p) },
             containerColor = MaterialTheme.colorScheme.surface,
             title = {
                 Text(
@@ -43,15 +43,15 @@ internal fun HostKeyGlobalAlert(verifier: SshHostKeyVerifier) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        verifier.confirmGlobalPending()
-                        Toast.makeText(context, context.getString(R.string.ssh_host_key_trusted_toast), Toast.LENGTH_LONG).show()
+                        if (verifier.confirmGlobalPending(p))
+                            Toast.makeText(context, context.getString(R.string.ssh_host_key_trusted_toast), Toast.LENGTH_LONG).show()
                     }
                 ) {
                     Text(stringResource(R.string.ssh_host_key_trust))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { verifier.dismissGlobalPending() }) {
+                TextButton(onClick = { verifier.dismissGlobalPending(p) }) {
                     Text(stringResource(R.string.ssh_host_key_reject))
                 }
             }

@@ -342,6 +342,7 @@ class AIEditorApp : Application(), Configuration.Provider, coil.ImageLoaderFacto
     /** 远程 SSH 连接管理器：远程模式下启动即用配置建立连接。 */
     @Inject
     lateinit var remoteSshConnection: com.aharou.feature.agent.domain.container.RemoteSshConnection
+    @Inject lateinit var executionSshConnections: com.aharou.feature.agent.domain.container.ExecutionSshConnections
 
     /** 全局网络可用性监听：网络恢复/切换链路时驱动即时重连。 */
     @Inject
@@ -569,12 +570,12 @@ class AIEditorApp : Application(), Configuration.Provider, coil.ImageLoaderFacto
                     .onFailure { FileLogger.w(TAG, "网络恢复后重连 SSH 失败", it) }
             }
         }
-        // 远程 SSH 连接期间维持前台服务：否则远程模式下的空闲会话切后台会被冻结、连接被切断。
-        // 用会话计数（而非用户常驻开关）表达，连接断开即释放，不影响用户对保活开关的选择。
+        // 所选连接或执行令牌仍被持有时维持保活，切换全局模式不能释放其他任务的连接保活。
         appScope.launch {
             var held = false
-            remoteSshConnection.connectionState.collect { state ->
-                val connected = state == com.aharou.feature.agent.domain.container.ConnectionState.CONNECTED
+            combine(remoteSshConnection.connectionState, executionSshConnections.activeUses) { state, uses ->
+                state == com.aharou.feature.agent.domain.container.ConnectionState.CONNECTED || uses > 0
+            }.distinctUntilChanged().collect { connected ->
                 if (connected && !held) {
                     TerminalKeepaliveService.startSession(this@AIEditorApp)
                     held = true

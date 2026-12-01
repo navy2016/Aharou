@@ -4,6 +4,7 @@ import com.aharou.feature.backup.domain.AgentMessageDto
 import com.aharou.feature.backup.domain.BackupMetadata
 import com.aharou.feature.backup.domain.BackupSnapshot
 import com.aharou.feature.backup.domain.ChatSessionDto
+import com.aharou.feature.backup.domain.SessionExecutionDto
 import com.aharou.feature.backup.domain.TodoItemDto
 import com.aharou.feature.backup.domain.toMetadata
 import kotlinx.coroutines.currentCoroutineContext
@@ -35,13 +36,20 @@ internal class BackupRestorePlan private constructor(
             var metadata: BackupMetadata? = null
             var legacy = false
             var modern = false
+            var executionSectionSeen = false
+            val executionIds = mutableSetOf<String>()
+            val executionBindings = mutableMapOf<String, com.aharou.feature.agent.domain.execution.ExecutionBinding>()
+            val summaryRecords = mutableListOf<com.aharou.feature.agent.data.local.entity.ContextSummaryEntity>()
+            val summarySources = mutableListOf<com.aharou.feature.agent.data.local.entity.ContextSummarySourceEntity>()
+            val summarySections = hashSetOf<String>()
+            val summaryValidator = SummaryBackupValidator()
             TarArchiveInputStream(file.inputStream().buffered()).use { tar ->
                 var entry = tar.nextEntry
                 while (entry != null) {
                     currentCoroutineContext().ensureActive()
                     val name = entry.name
                     require(entry.isCheckSumOK) { "Invalid backup tar checksum" }
-                    val knownFile = name in setOf("metadata.json", "snapshot.json", "chatSessions.jsonl", "messages.jsonl", "todoItems.jsonl") ||
+                    val knownFile = name in setOf("metadata.json", "snapshot.json", "chatSessions.jsonl", "messages.jsonl", "todoItems.jsonl", FILE_EXECUTIONS, FILE_CONTEXT_SUMMARIES, FILE_CONTEXT_SOURCES) ||
                         name.startsWith("workspaces/") || name.startsWith(GLOBAL_MEMORY_PREFIX) || name.startsWith(PROJECT_MEMORY_PREFIX)
                     if (knownFile) {
                         require(entry.isFile && !entry.isSymbolicLink && !entry.isLink) { "Backup entry is not a regular file" }
@@ -62,11 +70,35 @@ internal class BackupRestorePlan private constructor(
                         }
                         "chatSessions.jsonl" -> {
                             modern = true
-                            readBackupJsonl(tar, json, ChatSessionDto.serializer()) {}
+                            readBackupJsonl(tar, json, ChatSessionDto.serializer()) { summaryValidator.sessions(it) }
+                        }
+                        FILE_EXECUTIONS -> {
+                            require(!executionSectionSeen) { "Duplicate execution section" }
+                            executionSectionSeen = true
+                            modern = true
+                            readBackupJsonl(tar, json, SessionExecutionDto.serializer()) { rows ->
+                                rows.forEach { row ->
+                                    require(executionIds.add(row.sessionId)) { "Duplicate execution owner" }
+                                    validateExecutionBackup(row)
+                                    val binding = row.execution.copy(ready = true, preparationState = "ready")
+                                    val previous = executionBindings.putIfAbsent(binding.id, binding)
+                                    require(previous == null || previous == binding) { "Conflicting execution identity" }
+                                }
+                            }
+                        }
+                        FILE_CONTEXT_SUMMARIES -> {
+                            require(summarySections.add(name)) { "Duplicate summary section" }
+                            modern = true
+                            readBackupJsonl(tar, json, com.aharou.feature.agent.data.local.entity.ContextSummaryEntity.serializer()) { summaryRecords.addAll(it) }
+                        }
+                        FILE_CONTEXT_SOURCES -> {
+                            require(summarySections.add(name)) { "Duplicate summary source section" }
+                            modern = true
+                            readBackupJsonl(tar, json, com.aharou.feature.agent.data.local.entity.ContextSummarySourceEntity.serializer()) { summarySources.addAll(it) }
                         }
                         "messages.jsonl" -> {
                             modern = true
-                            readBackupJsonl(tar, json, AgentMessageDto.serializer()) {}
+                            readBackupJsonl(tar, json, AgentMessageDto.serializer()) { summaryValidator.messages(it) }
                         }
                         "todoItems.jsonl" -> {
                             modern = true
@@ -97,6 +129,9 @@ internal class BackupRestorePlan private constructor(
                 }
             }
             require(!(legacy && modern)) { "Mixed backup formats" }
+            require(summarySections.isEmpty() || summarySections.size == 2) { "Incomplete summary sections" }
+            validateSummaryBackup(summaryRecords, summarySources)
+            summaryValidator.validate(summaryRecords, summarySources)
             val meta = requireNotNull(metadata) { "Backup metadata missing" }
             checkVersion(meta.schemaVersion)
             return BackupRestorePlan(file, meta)

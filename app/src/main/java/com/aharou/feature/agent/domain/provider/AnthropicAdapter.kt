@@ -92,7 +92,7 @@ class AnthropicAdapter @Inject constructor(
             model = model,
             messages = anthropicMessages,
             system = buildSystemPayload(systemPrompt),
-            max_tokens = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS,
+            max_tokens = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_ANTHROPIC_OUTPUT_TOKENS,
             temperature = temperature,
             tools = toolDefs,
             stream = false
@@ -176,7 +176,7 @@ class AnthropicAdapter @Inject constructor(
             model = model,
             messages = anthropicMessages,
             system = buildSystemPayload(systemPrompt),
-            max_tokens = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_MAX_TOKENS,
+            max_tokens = maxOutputTokens?.takeIf { it > 0 } ?: DEFAULT_ANTHROPIC_OUTPUT_TOKENS,
             temperature = temperature,
             tools = toolDefs,
             stream = true
@@ -648,9 +648,6 @@ class AnthropicAdapter @Inject constructor(
          */
         fun totalInputTokens(input: Int, cacheRead: Int?, cacheCreation: Int?): Int =
             input + (cacheRead ?: 0) + (cacheCreation ?: 0)
-
-        /** 模型元数据缺输出上限时的兜底最大输出 token。 */
-        const val DEFAULT_MAX_TOKENS = 16384
 
         val gson = com.google.gson.Gson()
     }
