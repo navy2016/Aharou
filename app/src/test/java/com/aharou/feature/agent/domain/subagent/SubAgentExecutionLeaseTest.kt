@@ -8,7 +8,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertSame
 import org.junit.Test
 
 class SubAgentExecutionLeaseTest {
@@ -76,9 +75,13 @@ class SubAgentExecutionLeaseTest {
         val bus = SubAgentEventBus(MaxRunningSource { 2 }, CommunicationEnabledSource { true }, leases)
         leases.register("a", emptySet(), emptySet())
         val failure = java.io.IOException("database failed")
-        assertSame(failure, runCatching {
+        val actual = requireNotNull(runCatching {
             bus.grantWritePaths("a", setOf("src"), setOf("local\u0000/tree/src")) { throw failure }
         }.exceptionOrNull())
+        // 协程堆栈恢复可复制异常；传播契约保留类型、消息和原始原因，不要求外层对象身份。
+        assertEquals(failure.javaClass, actual.javaClass)
+        assertEquals(failure.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === failure })
         assertEquals(emptySet<String>(), leases.pathsFor("a"))
         assertFalse(leases.isUpdating("a"))
         val next = bus.reserveSpawn("b", "parent", "task")
@@ -142,9 +145,12 @@ class SubAgentExecutionLeaseTest {
     @Test fun cancellationReportedByPersistenceKeepsOldPermissionsAndClearsPendingScope() = runTest {
         leases.register("a", emptySet(), emptySet())
         val cancellation = kotlinx.coroutines.CancellationException("database cancelled")
-        assertSame(cancellation, runCatching {
+        val actual = requireNotNull(runCatching {
             leases.grantIfAvailable("a", setOf("src"), setOf("local\u0000/tree/src"), { emptySet() }) { throw cancellation }
         }.exceptionOrNull())
+        assertEquals(cancellation.javaClass, actual.javaClass)
+        assertEquals(cancellation.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === cancellation })
         assertEquals(emptySet<String>(), leases.pathsFor("a"))
         assertFalse(leases.isUpdating("a"))
     }

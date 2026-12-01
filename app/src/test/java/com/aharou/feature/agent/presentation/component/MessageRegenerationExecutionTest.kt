@@ -70,7 +70,10 @@ class MessageRegenerationExecutionTest {
     @Test fun unavailableExecutionCannotReloadImageFromAnotherWorkspace() = runTest {
         val failure = java.io.IOException("Execution workspace unavailable")
         coEvery { executions.resolve("child-session", any()) } throws failure
-        assertSame(failure, runCatching { regenerationInput(context, message(attachment), files, executions) }.exceptionOrNull())
+        val actual = requireNotNull(runCatching { regenerationInput(context, message(attachment), files, executions) }.exceptionOrNull())
+        assertEquals(failure.javaClass, actual.javaClass)
+        assertEquals(failure.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === failure })
         verify(exactly = 0) { files.forWorkspace(any()) }
         verify(exactly = 0) { files.copyToLocal(any()) }
     }
@@ -81,7 +84,10 @@ class MessageRegenerationExecutionTest {
         every { files.forExecution(binding, any()) } returns safe
         val failure = java.io.IOException("Remote image is unavailable")
         every { child.copyToLocal(path) } throws failure
-        assertSame(failure, runCatching { regenerationInput(context, message(attachment), files, executions) }.exceptionOrNull())
+        val actual = requireNotNull(runCatching { regenerationInput(context, message(attachment), files, executions) }.exceptionOrNull())
+        assertEquals(failure.javaClass, actual.javaClass)
+        assertEquals(failure.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === failure })
         verify(exactly = 0) { files.copyToLocal(any()) }
     }
 
@@ -90,7 +96,10 @@ class MessageRegenerationExecutionTest {
         every { files.forExecution(binding, any()) } returns child
         val cancellation = kotlinx.coroutines.CancellationException("cancelled during image reload")
         every { child.copyToLocal(path) } throws cancellation
-        assertSame(cancellation, runCatching { regenerationInput(context, message(attachment), files, executions) }.exceptionOrNull())
+        val actual = requireNotNull(runCatching { regenerationInput(context, message(attachment), files, executions) }.exceptionOrNull())
+        assertEquals(cancellation.javaClass, actual.javaClass)
+        assertEquals(cancellation.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === cancellation })
     }
 
     @Test fun textOnlyRegenerationDoesNotRequireFileAccess() = runTest {

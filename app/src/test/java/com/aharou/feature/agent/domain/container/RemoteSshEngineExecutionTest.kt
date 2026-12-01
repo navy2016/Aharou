@@ -77,7 +77,10 @@ class RemoteSshEngineExecutionTest {
     @Test fun bootstrapCancellationReleasesLeaseBeforeAnyCommandIsStarted() = runTest {
         val cancellation = CancellationException("cancel bootstrap")
         coEvery { bootstrap.syncIfNeeded(target) } throws cancellation
-        assertSame(cancellation, runCatching { engine.runCommandSync("write-once", null, 1000, binding) }.exceptionOrNull())
+        val actual = requireNotNull(runCatching { engine.runCommandSync("write-once", null, 1000, binding) }.exceptionOrNull())
+        assertEquals(cancellation.javaClass, actual.javaClass)
+        assertEquals(cancellation.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === cancellation })
         coVerify(exactly = 1) { lease.release() }
         coVerify(exactly = 0) { target.startBoundExecSession(any(), any()) }
     }

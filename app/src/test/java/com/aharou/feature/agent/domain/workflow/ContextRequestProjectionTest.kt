@@ -7,6 +7,7 @@ import com.aharou.feature.agent.domain.tool.ToolCall
 import com.aharou.feature.workspace.domain.FileAccessProvider
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -43,9 +44,12 @@ class ContextRequestProjectionTest {
             every { writeFile(any(), any(), any(), any()) } answers { stored[firstArg()] = secondArg() }
         }
         val result = AgentMessage.ToolResultMessage(id = "call", toolName = "readFile", result = "source".repeat(5_000))
+        val latest = AgentMessage.ToolResultMessage(id = "latest", toolName = "readFile", result = "latest".repeat(1_000))
         val history = listOf(AgentMessage.UserMessage(id = "user", content = "task"),
             AgentMessage.AssistantMessage(id = "call-owner", content = "", toolCalls = listOf(ToolCall("call", "readFile", emptyMap()))),
-            result, AgentMessage.AssistantMessage(id = "tail", content = "next"))
+            result,
+            AgentMessage.AssistantMessage(id = "latest-owner", content = "", toolCalls = listOf(ToolCall("latest", "readFile", emptyMap()))),
+            latest, AgentMessage.AssistantMessage(id = "tail", content = "next"))
         val request = CompactionRequest(mockk<AIProvider>(relaxed = true), 8_000, "system", emptyList(), ContextRequestProjection(true))
         val first = localContextProjection(history, request, ContextTrimPlanner(files), 90, 55)
         val reloaded = history.map { if (it is AgentMessage.ToolResultMessage) it.copy() else it }
@@ -54,6 +58,10 @@ class ContextRequestProjectionTest {
         assertNull(result.modelResult)
         assertEquals(30_000, result.result.length)
         assertTrue(request.estimate(first) < request.estimate(history))
+        assertSame(latest, first.filterIsInstance<AgentMessage.ToolResultMessage>().last())
+        assertNull(latest.modelResult)
+        assertEquals(listOf(result.result), stored.values.toList())
+        verify(exactly = 1) { files.writeFile(any(), result.result, any(), any()) }
         assertEquals(1, stored.size)
     }
 }

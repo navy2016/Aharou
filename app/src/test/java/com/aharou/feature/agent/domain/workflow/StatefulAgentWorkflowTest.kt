@@ -743,7 +743,10 @@ class StatefulAgentWorkflowTest {
             AgentMessage.UserMessage(content = "three"))
         val failure = java.io.IOException("Execution workspace is not ready")
         coEvery { executions.resolve("session", any()) } throws failure
-        assertSame(failure, runCatching { workflow.compactSession("session") {} }.exceptionOrNull())
+        val actual = requireNotNull(runCatching { workflow.compactSession("session") {} }.exceptionOrNull())
+        assertEquals(failure.javaClass, actual.javaClass)
+        assertEquals(failure.message, actual.message)
+        assertTrue(generateSequence(actual) { it.cause }.any { it === failure })
         verify(exactly = 0) { prompts.build(any(), any()) }
         verify(exactly = 0) { files.forWorkspace(any()) }
         coVerify(exactly = 0) { compactor.compactIfNeeded(any(), any(), any(), any(), any(), any(), any()) }

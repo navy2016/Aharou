@@ -131,7 +131,14 @@ class MigrationTest {
         val sqlite = helper.createDatabase(dbName, 80)
         // Schema 81 is produced by the real migration because its exported JSON is not checked in.
         MigrationLoader.loadMigrations(context).single { it.startVersion == 80 }.migrate(sqlite)
-        sqlite.execSQL("INSERT INTO chat_sessions (id, title, createdAt, updatedAt, workspacePath) VALUES ('parent', 'chat', 1, 1, '/project')")
+        // Kotlin 实体默认值不会用于原始 SQL；夹具需满足旧 schema 的所有非空列。
+        sqlite.execSQL("""
+            INSERT INTO chat_sessions (
+                id, title, createdAt, updatedAt, workspacePath, mode, reasoningEffort,
+                totalInputTokens, totalOutputTokens, lastInputTokens, isPinned, ghostMode,
+                goalTurnCount, goalStartInputTokens, goalStartOutputTokens
+            ) VALUES ('parent', 'chat', 1, 1, '/project', 'BUILD', 'DEFAULT', 0, 0, 0, 0, 0, 0, 0, 0)
+        """.trimIndent())
         listOf("parent", "pipeline:old").forEach { id ->
             sqlite.execSQL("INSERT INTO session_execution_bindings (sessionId, executionId, projectRoot, executionRoot, profileId, mode, isolation, projectExecutionRoot, state, createdAt) " +
                 "VALUES (?, 'execution', '/project', '/trees/one', 'builtin-alpine', 'LOCAL_PROOT', 'worktree', '/project', 'preparing', 1)", arrayOf(id))

@@ -434,13 +434,21 @@ class ContextCompactorTest {
         compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
         compactor.monotonicTime = { testScheduler.currentTime }
         prepare()
-        coEvery { provider.complete(any(), any(), any(), any()) } coAnswers { awaitCancellation() }
-        val original = history()
+        val times = mutableListOf<Pair<String, Long>>()
+        coEvery { provider.complete(any(), any(), any(), any()) } coAnswers {
+            times += "request" to testScheduler.currentTime
+            try { awaitCancellation() } finally { times += "cancelled" to testScheduler.currentTime }
+        }
+        coEvery { records.insert(any()) } coAnswers { times += "recorded" to testScheduler.currentTime }
+        // 强制摘要使用不触发文件裁剪的材料，避免真实 IO 线程与 runTest 的虚拟计时器竞争。
+        val original = history(6_000)
         val events = mutableListOf<AgentEvent>()
         val result = compact(original, provider, files, force = true, onEvent = { events.add(it) })
         assertFalse(result.changed)
         assertSame(original, result.messages)
+        assertEquals(listOf("request" to 0L, "cancelled" to 115_000L, "recorded" to 115_000L), times)
         assertEquals(115_000L, testScheduler.currentTime)
+        assertEquals(1, events.count { it is AgentEvent.CompactionStarted })
         assertEquals(1, events.count { it is AgentEvent.CompactionFailed })
         coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
         coVerify { provider.maxOutputTokens = 8_000 }
@@ -467,22 +475,31 @@ class ContextCompactorTest {
         compactor.backgroundDispatcher = StandardTestDispatcher(testScheduler)
         compactor.monotonicTime = { testScheduler.currentTime }
         prepare()
+        val times = mutableListOf<Pair<String, Long>>()
         coEvery { metadata.resolve(any(), any(), any()) } coAnswers {
             delay(20_000)
+            times += "metadata" to testScheduler.currentTime
             ModelMetadata(id = "summary", contextTokens = 16_000)
         }
         coEvery { settings.compactionThresholdPercent() } coAnswers {
             delay(20_000)
+            times += "settings" to testScheduler.currentTime
             90
         }
         coEvery { provider.complete(any(), any(), any(), any()) } coAnswers {
-            delay(100_000)
-            AIResponse("handoff", stopReason = "stop")
+            times += "request" to testScheduler.currentTime
+            try {
+                delay(100_000)
+                AIResponse("handoff", stopReason = "stop")
+            } finally { times += "cancelled" to testScheduler.currentTime }
         }
-        val original = history()
+        coEvery { records.insert(any()) } coAnswers { times += "recorded" to testScheduler.currentTime }
+        val original = history(6_000)
         val result = compact(original, provider, files, force = true)
         assertFalse(result.changed)
         assertSame(original, result.messages)
+        assertEquals(listOf("settings" to 20_000L, "metadata" to 40_000L, "metadata" to 60_000L,
+            "request" to 60_000L, "cancelled" to 115_000L, "recorded" to 115_000L), times)
         assertEquals(115_000L, testScheduler.currentTime)
         coVerify(exactly = 1) { provider.complete(any(), any(), any(), any()) }
         coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
@@ -514,13 +531,14 @@ class ContextCompactorTest {
         compactor.monotonicTime = { testScheduler.currentTime }
         prepare()
         coEvery { dao.getMessagesBySessionOnce("session") } coAnswers { awaitCancellation() }
-        val original = history()
+        val original = history(6_000)
         val events = mutableListOf<AgentEvent>()
         val result = compact(original, provider, files, "session", force = true, onEvent = { events.add(it) })
         assertFalse(result.changed)
         assertSame(original, result.messages)
         assertEquals(30_000L, testScheduler.currentTime)
         assertTrue(events.single { it is AgentEvent.CompactionFailed } is AgentEvent.CompactionFailed)
+        coVerify(exactly = 1) { dao.getMessagesBySessionOnce("session") }
         coVerify(exactly = 0) { provider.complete(any(), any(), any(), any()) }
         coVerify(exactly = 0) { dao.commitCompaction(any(), any(), any(), any()) }
     }
